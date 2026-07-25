@@ -4,6 +4,15 @@ import re
 import sys
 import yt_dlp
 
+# Optional structured progress events (see transcribe.py for the pattern).
+try:
+    import run_events
+except Exception:  # pragma: no cover
+    class _NoEvents:
+        def __getattr__(self, _name):
+            return lambda *a, **k: None
+    run_events = _NoEvents()
+
 
 DEFAULT_TABS = ("videos", "shorts", "streams")
 KNOWN_TABS = {"videos", "shorts", "streams", "live"}
@@ -234,6 +243,8 @@ def main():
     print(f"Wrote {len(deduped)} URL(s) to {output_path}" +
           (f" ({dup_count} duplicate(s) removed)" if dup_count else ""))
     print(bar)
+
+    run_events.summary("parse", len(deduped), 0, dup_count, len(deduped))
 
     if not deduped:
         sys.exit(1)

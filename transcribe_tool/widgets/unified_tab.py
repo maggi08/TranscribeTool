@@ -159,6 +159,8 @@ def analyze_input(text: str) -> InputAnalysis:
 
 class UnifiedTab(QWidget):
     output = Signal(str)
+    progress = Signal(dict)
+    run_started = Signal(str)  # logs directory for this run
     finished = Signal(int)
     run_state_changed = Signal(bool)
     backend_label_changed = Signal(str)
@@ -169,8 +171,14 @@ class UnifiedTab(QWidget):
 
         self._pipeline = PipelineRunner(self)
         self._pipeline.output.connect(self.output.emit)
+        self._pipeline.progress.connect(self.progress.emit)
         self._pipeline.step_changed.connect(
             lambda step: self.output.emit(f"[pipeline] step: {step}\n")
+        )
+        # Announce each step as a progress event too, so the clean pane opens a
+        # section header for it even before the script's own batch_start lands.
+        self._pipeline.step_changed.connect(
+            lambda step: self.progress.emit({"kind": "step", "step": step})
         )
         self._pipeline.finished.connect(self._on_pipeline_finished)
 
@@ -447,6 +455,10 @@ class UnifiedTab(QWidget):
         if not steps:
             self.output.emit("[error] Nothing to do — turn on at least one step.\n")
             return
+        # Logs for this run land next to the results, in <destination>/logs.
+        dest = self.dest_path.text().strip()
+        if dest:
+            self.run_started.emit(str(Path(dest).expanduser() / "logs"))
         self._set_running(True)
         self._pipeline.run(steps)
 

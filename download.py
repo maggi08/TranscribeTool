@@ -7,6 +7,16 @@ from pathlib import Path
 
 import yt_dlp
 
+# Structured progress events for the GUI's clean progress pane. Optional — see
+# the same guarded import in transcribe.py (this file is shared with pako too).
+try:
+    import run_events
+except Exception:  # pragma: no cover
+    class _NoEvents:
+        def __getattr__(self, _name):
+            return lambda *a, **k: None
+    run_events = _NoEvents()
+
 # SHARED FILE — kept byte-identical in two repos (like transcribe.py):
 #   - pako/.claude/skills/transcribe/scripts/download.py
 #   - TranscribeTool/download.py
@@ -309,9 +319,12 @@ def main():
     failed = []
     subtitle_count = 0
 
+    run_events.batch_start("download", total)
+
     for i, link in enumerate(links, 1):
         print(f"\n[{i}/{total}] {link}")
         print("-" * 60)
+        run_events.item_start("download", i, total, link)
         try:
             title, source = download(
                 link, output_dir, audio_only=args.audio_only,
@@ -323,9 +336,12 @@ def main():
             if source == "subtitle":
                 subtitle_count += 1
             print(f"\n  ✓ [{i}/{total}] Done: {title}")
+            note = "субтитры" if source == "subtitle" else ""
+            run_events.item_done("download", i, total, title or link, note)
         except Exception as e:
             failed.append((link, str(e)))
             print(f"\n  ✗ [{i}/{total}] Failed: {e}")
+            run_events.item_fail("download", i, total, link, str(e))
 
     print("\n" + bar)
     summary = f"Summary: {len(succeeded)} succeeded, {len(failed)} failed (of {total})"
@@ -333,6 +349,8 @@ def main():
         summary += f" — {subtitle_count} via subtitles (no download/transcribe)"
     print(summary)
     print(bar)
+
+    run_events.summary("download", len(succeeded), len(failed), 0, total)
 
     if failed:
         print("\nFailed downloads:")

@@ -26,16 +26,31 @@ from PySide6.QtCore import QObject, QThread, Signal
 
 from .. import paths
 
+try:
+    import run_events
+except Exception:  # pragma: no cover - run_events lives at the project root
+    run_events = None
+
 
 class _CancelledByUser(BaseException):
     """Raised inside the worker thread on cancel — bypasses normal except blocks."""
 
 
 class _SignalWriter:
-    """File-like object: emits Qt signal on write, raises on cancellation."""
+    """File-like object that splits the captured stdout/stderr stream in two.
 
-    def __init__(self, signal: Signal, cancel_event: threading.Event):
-        self._signal = signal
+    Ordinary text is emitted on ``output`` (the full-log pane). Structured
+    progress events (run_events sentinel lines) are parsed and emitted on
+    ``progress`` instead, and kept OUT of the full log so it stays human-clean.
+
+    Buffered per line so we can reliably detect a whole sentinel line before
+    deciding where it goes. Raises on cancellation, like before.
+    """
+
+    def __init__(self, output: Signal, progress: Signal,
+                 cancel_event: threading.Event):
+        self._output = output
+        self._progress = progress
         self._cancel_event = cancel_event
         self._buffer = ""
 
@@ -47,16 +62,31 @@ class _SignalWriter:
         # Normalise \r → \n so yt-dlp's in-place progress lines render
         # one-per-line in the log pane.
         s = s.replace("\r\n", "\n").replace("\r", "\n")
-        if s:
-            self._signal.emit(s)
+        if not s:
+            return 0
+        self._buffer += s
+        while "\n" in self._buffer:
+            line, self._buffer = self._buffer.split("\n", 1)
+            self._dispatch(line + "\n")
         return len(s)
+
+    def _dispatch(self, line: str) -> None:
+        evt = run_events.parse_line(line) if run_events is not None else None
+        if evt is not None:
+            self._progress.emit(evt)
+        else:
+            self._output.emit(line)
 
     def writelines(self, lines) -> None:
         for line in lines:
             self.write(line)
 
     def flush(self) -> None:
-        pass
+        # Emit any trailing partial line (e.g. print(..., end="")) so nothing
+        # is swallowed at end of run.
+        if self._buffer:
+            rest, self._buffer = self._buffer, ""
+            self._dispatch(rest)
 
     def isatty(self) -> bool:
         return False
@@ -66,6 +96,7 @@ class _ScriptThread(QThread):
     """Worker thread: runs a script as __main__ with redirected stdio."""
 
     output = Signal(str)
+    progress = Signal(dict)
     finished_with_code = Signal(int)
 
     def __init__(self, script: str, args: list[str], cancel_event: threading.Event):
@@ -75,7 +106,7 @@ class _ScriptThread(QThread):
         self.cancel_event = cancel_event
 
     def run(self) -> None:
-        writer = _SignalWriter(self.output, self.cancel_event)
+        writer = _SignalWriter(self.output, self.progress, self.cancel_event)
         saved_argv = sys.argv[:]
         saved_cwd = os.getcwd()
         code = 0
@@ -107,6 +138,10 @@ class _ScriptThread(QThread):
                     except _CancelledByUser:
                         pass
         finally:
+            try:
+                writer.flush()
+            except Exception:
+                pass
             sys.argv = saved_argv
             try:
                 os.chdir(saved_cwd)
@@ -119,6 +154,7 @@ class JobRunner(QObject):
     """Public API kept compatible with the old subprocess-based runner."""
 
     output = Signal(str)
+    progress = Signal(dict)
     started = Signal()
     finished = Signal(int)
 
@@ -138,10 +174,14 @@ class JobRunner(QObject):
         # Make sure PATH includes our bundled ffmpeg for the in-process script run too
         for k, v in paths.environ_with_bundled_bins().items():
             os.environ[k] = v
+        # Tell the CLI scripts to emit machine-readable progress events, which
+        # _SignalWriter routes to the progress pane (and strips from the full log).
+        os.environ["TRANSCRIBE_UI_EVENTS"] = "1"
 
         self._cancel_event = threading.Event()
         thread = _ScriptThread(script, args, self._cancel_event)
         thread.output.connect(self.output.emit)
+        thread.progress.connect(self.progress.emit)
         thread.finished_with_code.connect(self._on_finished)
         self._thread = thread
 

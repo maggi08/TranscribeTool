@@ -8,6 +8,7 @@ from .job_runner import JobRunner
 
 class PipelineRunner(QObject):
     output = Signal(str)
+    progress = Signal(dict)
     started = Signal()
     step_changed = Signal(str)  # "parse" | "download" | "transcribe"
     finished = Signal(int)      # 0 on full success, else exit code of failing step
@@ -20,6 +21,7 @@ class PipelineRunner(QObject):
         super().__init__(parent)
         self._runner = JobRunner(self)
         self._runner.output.connect(self.output.emit)
+        self._runner.progress.connect(self.progress.emit)
         self._runner.finished.connect(self._on_step_finished)
         self._steps: list[tuple[str, str, list[str]]] = []  # (label, script, args)
         self._current_label: str | None = None

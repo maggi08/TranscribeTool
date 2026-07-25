@@ -40,6 +40,17 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+# Structured progress events for the GUI's clean progress pane. Optional: this
+# file is shared byte-for-byte with pako's skill, whose tree has no run_events —
+# there it degrades to a no-op stub so nothing breaks.
+try:
+    import run_events
+except Exception:  # pragma: no cover - fallback for the shared/standalone copy
+    class _NoEvents:
+        def __getattr__(self, _name):
+            return lambda *a, **k: None
+    run_events = _NoEvents()
+
 MEDIA_EXTENSIONS = (
     "mp3", "mp4", "m4a", "wav", "flac", "ogg", "opus",
     "aac", "wma", "webm", "mkv", "avi", "mov",
@@ -394,7 +405,8 @@ def _transcribe_one(backend: WhisperBackend, audio: Path, out_dir: Path,
 
 
 def _transcribe_file(backend: WhisperBackend, audio: Path, language: str | None,
-                     progress: ProgressLog, delete_after: bool = False) -> None:
+                     progress: ProgressLog, delete_after: bool = False) -> str:
+    """Transcribe one file. Returns "done" or "skipped"; raises on failure."""
     out_dir = audio.parent
     txt = out_dir / (audio.stem + ".txt")
 
@@ -411,7 +423,7 @@ def _transcribe_file(backend: WhisperBackend, audio: Path, language: str | None,
         if txt.exists():
             print(f"Skipping (done in previous run): {audio.name}")
             _cleanup_media()
-            return
+            return "skipped"
         # Stale log entry — log claims done but no .txt on disk.
         # Fall through and re-transcribe.
         print(f"Note: log says done but no .txt found — re-transcribing {audio.name}")
@@ -419,7 +431,7 @@ def _transcribe_file(backend: WhisperBackend, audio: Path, language: str | None,
         print(f"Skipping (already transcribed): {audio.name}")
         progress.mark_done(audio)
         _cleanup_media()
-        return
+        return "skipped"
 
     # Re-check per file: a long batch fills the disk itself (downloads, chunks, .txt),
     # so a run that was safe at the start can walk into the danger zone by file 200.
@@ -451,6 +463,7 @@ def _transcribe_file(backend: WhisperBackend, audio: Path, language: str | None,
         total = len(chunks)
         for i, chunk in enumerate(chunks, 1):
             print(f"  [{i}/{total}]")
+            run_events.chunk("transcribe", i, total, audio.name)
             _transcribe_one(backend, chunk, chunk_dir, language)
 
         print("  Merging chunks...")
@@ -470,6 +483,7 @@ def _transcribe_file(backend: WhisperBackend, audio: Path, language: str | None,
     print("")
     print(f"Output saved to: {txt}")
     _cleanup_media()
+    return "done"
 
 
 def _collect_files(target: Path) -> list[Path]:
@@ -584,26 +598,54 @@ def main() -> None:
     #                   and a long batch never blocks the other caller for more than a chunk.
     #   FasterWhisper — caches the model in-process until exit (transcribe.py `_load`), so
     #                   it has no choice but to hold the lock for the whole batch.
+    # Gather every file up front so the progress view knows the true total
+    # across all targets, not just the current folder.
+    plan: list[tuple[Path, ProgressLog]] = []
+    for target in targets:
+        log_dir = target if target.is_dir() else target.parent
+        progress = ProgressLog(log_dir / ".transcribe_done.log")
+        files = _collect_files(target)
+        if not files:
+            if target.is_dir():
+                print(f"No audio/video files found in: {target}")
+            continue
+        if target.is_dir():
+            print(f"Found {len(files)} file(s) to transcribe in: {target}")
+        for audio in files:
+            plan.append((audio, progress))
+
+    total = len(plan)
+    run_events.batch_start("transcribe", total)
+    ok = failed = skipped = 0
+
     hold_batch_lock = isinstance(backend, FasterWhisperBackend)
     with (whisper_lock() if hold_batch_lock else contextlib.nullcontext()):
-        for target in targets:
-            log_dir = target if target.is_dir() else target.parent
-            progress = ProgressLog(log_dir / ".transcribe_done.log")
-
-            files = _collect_files(target)
-            if not files:
-                if target.is_dir():
-                    print(f"No audio/video files found in: {target}")
+        for index, (audio, progress) in enumerate(plan, 1):
+            run_events.item_start("transcribe", index, total, audio.name)
+            # One bad file must not abort the whole batch — count it and move on.
+            try:
+                status = _transcribe_file(
+                    backend, audio, args.language, progress,
+                    delete_after=args.delete_after,
+                )
+            except Exception as e:
+                failed += 1
+                print(f"Error transcribing {audio.name}: {e}", file=sys.stderr)
+                run_events.item_fail("transcribe", index, total, audio.name, str(e))
                 continue
-            if target.is_dir():
-                print(f"Found {len(files)} file(s) to transcribe in: {target}")
+            if status == "skipped":
+                skipped += 1
+                run_events.item_skip("transcribe", index, total, audio.name)
+            else:
+                ok += 1
+                run_events.item_done("transcribe", index, total, audio.name)
 
-            for audio in files:
-                _transcribe_file(backend, audio, args.language, progress,
-                                 delete_after=args.delete_after)
-
+    run_events.summary("transcribe", ok, failed, skipped, total)
     print("")
-    print("=== All done ===")
+    print(f"=== All done — {ok} ok, {failed} failed, {skipped} skipped "
+          f"(of {total}) ===")
+    if failed:
+        sys.exit(1)
 
 
 if __name__ == "__main__":
