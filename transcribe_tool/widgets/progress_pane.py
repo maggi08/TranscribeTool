@@ -27,6 +27,8 @@ _STEP_LABELS = {
     "parse": "Парсинг",
     "download": "Загрузка",
     "transcribe": "Транскрипция",
+    "frames": "Кадры",
+    "cleanup": "Очистка",
 }
 
 # Theme-agnostic status colours (match the greens/oranges already used elsewhere).

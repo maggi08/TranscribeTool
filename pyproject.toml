@@ -11,7 +11,9 @@ dependencies = [
     "yt-dlp[default]",
     "platformdirs",
     "faster-whisper",
+    "numpy",
     "mlx-whisper ; platform_machine == 'arm64' and sys_platform == 'darwin'",
+    "pyobjc-framework-Vision ; sys_platform == 'darwin'",
 ]
 
 [project.optional-dependencies]
@@ -22,7 +24,7 @@ dev = ["pyinstaller>=6.0"]
 transcribe-tool = "transcribe_tool.main:main"
 
 [tool.setuptools]
-py-modules = ["parse", "download", "transcribe", "app"]
+py-modules = ["parse", "download", "transcribe", "frames", "app"]
 
 [tool.setuptools.packages.find]
 include = ["transcribe_tool*"]

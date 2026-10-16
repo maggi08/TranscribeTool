@@ -36,6 +36,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -200,7 +201,9 @@ def whisper_lock(timeout: int = LOCK_TIMEOUT):
 class WhisperBackend:
     name: str = "base"
 
-    def transcribe_file(self, audio: Path, out_dir: Path, language: str | None) -> Path:
+    def transcribe_file(self, audio: Path, out_dir: Path, language: str | None,
+                        srt: bool = False) -> Path:
+        """Write `<stem>.txt` (and `<stem>.srt` when srt=True) into out_dir."""
         raise NotImplementedError
 
 
@@ -212,18 +215,25 @@ class MlxBackend(WhisperBackend):
         self.model = _resolve_mlx_model(model)
 
     @staticmethod
-    def _buggy_output_path(audio: Path, out_dir: Path) -> Path:
+    def _buggy_output_path(audio: Path, out_dir: Path, ext: str = "txt") -> Path:
         """mlx_whisper uses `pathlib.Path(stem).with_suffix('.txt')` which
         wrongly treats text after any `.` in the stem as an extension.
         Predict where it will actually write so we can rename afterwards.
         """
-        return (out_dir / audio.stem).with_suffix(".txt")
+        return (out_dir / audio.stem).with_suffix("." + ext)
 
-    def transcribe_file(self, audio: Path, out_dir: Path, language: str | None) -> Path:
+    def transcribe_file(self, audio: Path, out_dir: Path, language: str | None,
+                        srt: bool = False) -> Path:
+        # mlx_whisper takes ONE --output-format; .txt + .srt needs "all", which also
+        # writes .vtt/.tsv/.json. Those go to a private temp dir and only .txt/.srt
+        # are moved out, so a user's own `<name>.vtt` next to the media is never hit.
+        work_dir = out_dir
+        if srt:
+            work_dir = Path(tempfile.mkdtemp(prefix=".whisper-", dir=str(out_dir)))
         cmd = [
             self.exe, str(audio),
-            "--output-dir", str(out_dir),
-            "--output-format", "txt",
+            "--output-dir", str(work_dir),
+            "--output-format", "all" if srt else "txt",
             "--model", self.model,
             "--condition-on-previous-text", "False",
             "--compression-ratio-threshold", "1.8",
@@ -238,14 +248,21 @@ class MlxBackend(WhisperBackend):
         # starve pako's bot, and a voice message would hang until the lock timeout instead
         # of slipping in between chunks. Per-invocation keeps the one-model-at-a-time
         # guarantee while letting the two callers interleave.
-        with whisper_lock():
-            subprocess.run(cmd, check=True)
+        try:
+            with whisper_lock():
+                subprocess.run(cmd, check=True)
 
-        expected = out_dir / (audio.stem + ".txt")
-        buggy = self._buggy_output_path(audio, out_dir)
-        if expected != buggy and buggy.exists() and not expected.exists():
-            buggy.rename(expected)
-        return expected
+            for ext in (("txt", "srt") if srt else ("txt",)):
+                written = work_dir / (audio.stem + "." + ext)
+                buggy = self._buggy_output_path(audio, work_dir, ext)
+                if written != buggy and buggy.exists() and not written.exists():
+                    buggy.rename(written)
+                if work_dir != out_dir and written.exists():
+                    os.replace(str(written), str(out_dir / written.name))
+        finally:
+            if work_dir != out_dir:
+                shutil.rmtree(work_dir, ignore_errors=True)
+        return out_dir / (audio.stem + ".txt")
 
 
 class FasterWhisperBackend(WhisperBackend):
@@ -263,7 +280,8 @@ class FasterWhisperBackend(WhisperBackend):
             self._model = WhisperModel(self.model_name, compute_type=self.compute_type)
         return self._model
 
-    def transcribe_file(self, audio: Path, out_dir: Path, language: str | None) -> Path:
+    def transcribe_file(self, audio: Path, out_dir: Path, language: str | None,
+                        srt: bool = False) -> Path:
         model = self._load()
         segments, _info = model.transcribe(
             str(audio),
@@ -275,11 +293,15 @@ class FasterWhisperBackend(WhisperBackend):
             hallucination_silence_threshold=2.0,
         )
         out_path = out_dir / (audio.stem + ".txt")
+        cues: list[tuple[float, float, str]] = []
         with out_path.open("w", encoding="utf-8") as f:
             for seg in segments:
                 text = seg.text.strip()
                 if text:
                     f.write(text + "\n")
+                    cues.append((seg.start, seg.end, text))
+        if srt:
+            _write_srt(out_dir / (audio.stem + ".srt"), cues)
         return out_path
 
 
@@ -360,13 +382,19 @@ def _probe_duration(audio: Path) -> int | None:
     ~690 MB of PCM plus ~550 MB of mel spectrogram ON TOP of the 2.9 GB model.
     Unknown duration must mean "chunk it", never "swallow it whole".
     """
+    seconds = _probe_seconds(audio)
+    return int(seconds) if seconds is not None else None
+
+
+def _probe_seconds(media: Path) -> float | None:
+    """Exact duration in seconds, or None if ffprobe could not tell."""
     try:
         out = subprocess.check_output(
             ["ffprobe", "-v", "error", "-show_entries", "format=duration",
-             "-of", "csv=p=0", str(audio)],
+             "-of", "csv=p=0", str(media)],
             stderr=subprocess.DEVNULL,
         ).decode().strip()
-        return int(float(out))
+        return float(out)
     except Exception:
         return None
 
@@ -391,24 +419,87 @@ def _split_into_chunks(audio: Path, chunk_dir: Path, ext: str) -> list[Path]:
 
 
 # ---------------------------------------------------------------------------
+# Timed transcript (.srt) — opt-in via --srt; TranscribeTool's frames.py lines
+# key frames up against it
+# ---------------------------------------------------------------------------
+
+_SRT_TIME = re.compile(r"(\d+):(\d{2}):(\d{2})[,.](\d{3})")
+
+
+def _srt_stamp(seconds: float) -> str:
+    ms = max(0, int(round(seconds * 1000)))
+    h, ms = divmod(ms, 3600000)
+    m, ms = divmod(ms, 60000)
+    s, ms = divmod(ms, 1000)
+    return "%02d:%02d:%02d,%03d" % (h, m, s, ms)
+
+
+def _read_srt(path: Path) -> list[tuple[float, float, str]]:
+    cues: list[tuple[float, float, str]] = []
+    raw = path.read_text(encoding="utf-8").replace("\r\n", "\n").strip()
+    for block in re.split(r"\n\s*\n", raw):
+        lines = block.splitlines()
+        for i, line in enumerate(lines):
+            if "-->" not in line:
+                continue
+            stamps = _SRT_TIME.findall(line)
+            text = "\n".join(lines[i + 1:]).strip()
+            if len(stamps) == 2 and text:
+                start, end = (int(h) * 3600 + int(m) * 60 + int(s) + int(ms) / 1000
+                              for h, m, s, ms in stamps)
+                cues.append((start, end, text))
+            break
+    return cues
+
+
+def _write_srt(path: Path, cues) -> None:
+    with path.open("w", encoding="utf-8") as f:
+        for i, (start, end, text) in enumerate(cues, 1):
+            f.write("%d\n%s --> %s\n%s\n\n" % (i, _srt_stamp(start), _srt_stamp(end), text))
+
+
+def _merge_chunk_srts(chunks: list[Path], chunk_dir: Path, out: Path) -> None:
+    """Concatenate per-chunk .srt files, shifting each by the chunks before it.
+
+    The shift is the chunks' REAL length from ffprobe, not CHUNK_SECONDS: `-c copy`
+    segmenting cuts on packet/keyframe boundaries, so on a video a chunk can run a few
+    seconds long or short, and those errors would add up over a long file.
+    """
+    cues: list[tuple[float, float, str]] = []
+    offset = 0.0
+    for chunk in chunks:
+        part = chunk_dir / (chunk.stem + ".srt")
+        if part.exists():
+            cues.extend((s + offset, e + offset, t) for s, e, t in _read_srt(part))
+        length = _probe_seconds(chunk)
+        offset += length if length is not None else CHUNK_SECONDS
+    _write_srt(out, cues)
+
+
+# ---------------------------------------------------------------------------
 # Core flow (same output format as transcribe.sh so existing log parsers work)
 # ---------------------------------------------------------------------------
 
 def _transcribe_one(backend: WhisperBackend, audio: Path, out_dir: Path,
-                    language: str | None) -> Path:
+                    language: str | None, srt: bool = False) -> Path:
     txt = out_dir / (audio.stem + ".txt")
-    if txt.exists():
+    if txt.exists() and (not srt or (out_dir / (audio.stem + ".srt")).exists()):
         print(f"  Skipping (already done): {audio.name}")
         return txt
     print(f"  Transcribing: {audio.name}")
-    return backend.transcribe_file(audio, out_dir, language)
+    return backend.transcribe_file(audio, out_dir, language, srt=srt)
 
 
 def _transcribe_file(backend: WhisperBackend, audio: Path, language: str | None,
-                     progress: ProgressLog, delete_after: bool = False) -> str:
+                     progress: ProgressLog, delete_after: bool = False,
+                     srt: bool = False) -> str:
     """Transcribe one file. Returns "done" or "skipped"; raises on failure."""
     out_dir = audio.parent
     txt = out_dir / (audio.stem + ".txt")
+    srt_path = out_dir / (audio.stem + ".srt")
+    # With --srt a file is finished only once its timed transcript exists too, so a
+    # folder transcribed earlier without --srt gets redone rather than skipped.
+    missing = ".txt" if not txt.exists() else (".srt" if srt and not srt_path.exists() else "")
 
     def _cleanup_media():
         if not delete_after:
@@ -420,14 +511,14 @@ def _transcribe_file(backend: WhisperBackend, audio: Path, language: str | None,
             print(f"  Warning: could not delete {audio.name}: {e}")
 
     if progress.is_done(audio):
-        if txt.exists():
+        if not missing:
             print(f"Skipping (done in previous run): {audio.name}")
             _cleanup_media()
             return "skipped"
-        # Stale log entry — log claims done but no .txt on disk.
+        # Stale log entry — log claims done but no .txt (or wanted .srt) on disk.
         # Fall through and re-transcribe.
-        print(f"Note: log says done but no .txt found — re-transcribing {audio.name}")
-    if txt.exists():
+        print(f"Note: log says done but no {missing} found — re-transcribing {audio.name}")
+    if not missing:
         print(f"Skipping (already transcribed): {audio.name}")
         progress.mark_done(audio)
         _cleanup_media()
@@ -458,18 +549,20 @@ def _transcribe_file(backend: WhisperBackend, audio: Path, language: str | None,
             single = True
 
     if single:
-        _transcribe_one(backend, audio, out_dir, language)
+        _transcribe_one(backend, audio, out_dir, language, srt=srt)
     else:
         total = len(chunks)
         for i, chunk in enumerate(chunks, 1):
             print(f"  [{i}/{total}]")
             run_events.chunk("transcribe", i, total, audio.name)
-            _transcribe_one(backend, chunk, chunk_dir, language)
+            _transcribe_one(backend, chunk, chunk_dir, language, srt=srt)
 
         print("  Merging chunks...")
         with txt.open("w", encoding="utf-8") as out:
             for t in sorted(chunk_dir.glob("chunk_*.txt")):
                 out.write(t.read_text(encoding="utf-8"))
+        if srt:
+            _merge_chunk_srts(chunks, chunk_dir, srt_path)
         shutil.rmtree(chunk_dir, ignore_errors=True)
         print("  Chunks cleaned up.")
 
@@ -482,6 +575,8 @@ def _transcribe_file(backend: WhisperBackend, audio: Path, language: str | None,
         pass
     print("")
     print(f"Output saved to: {txt}")
+    if srt:
+        print(f"Timed transcript: {srt_path}")
     _cleanup_media()
     return "done"
 
@@ -533,6 +628,12 @@ def main() -> None:
         action="store_true",
         help="Delete the media file after a successful transcription (saves disk space). "
              "Also cleans up already-transcribed files when found.",
+    )
+    parser.add_argument(
+        "--srt",
+        action="store_true",
+        help="Also write a timed transcript <name>.srt next to the .txt. A file whose "
+             ".txt exists but .srt does not is transcribed again.",
     )
     parser.add_argument(
         "--cleanup-only",
@@ -626,7 +727,7 @@ def main() -> None:
             try:
                 status = _transcribe_file(
                     backend, audio, args.language, progress,
-                    delete_after=args.delete_after,
+                    delete_after=args.delete_after, srt=args.srt,
                 )
             except Exception as e:
                 failed += 1

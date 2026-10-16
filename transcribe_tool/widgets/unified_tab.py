@@ -31,6 +31,12 @@ VIDEO_URL_RE = re.compile(
     r"^https?://(?:www\.)?(?:youtube\.com/(?:watch\?v=|shorts/|live/|embed/)|youtu\.be/)[\w-]+",
     re.IGNORECASE,
 )
+# A single Instagram post / reel / IGTV video. Profiles are not supported: yt-dlp's
+# Instagram user extractor is marked broken, so there is no "parse channel" for them.
+INSTAGRAM_URL_RE = re.compile(
+    r"^https?://(?:www\.)?instagram\.com/(?:[\w.]+/)?(?:p|tv|reels?)/[\w-]+",
+    re.IGNORECASE,
+)
 CHANNEL_URL_RE = re.compile(
     r"^https?://(?:www\.)?youtube\.com/(?:@[^/?#]+|c/[^/?#]+|channel/[^/?#]+|user/[^/?#]+)",
     re.IGNORECASE,
@@ -96,7 +102,7 @@ def analyze_input(text: str) -> InputAnalysis:
                 kinds.append("video")  # radio mixes aren't real playlists
             else:
                 kinds.append("playlist")
-        elif VIDEO_URL_RE.match(it):
+        elif VIDEO_URL_RE.match(it) or INSTAGRAM_URL_RE.match(it):
             kinds.append("video")
         elif CHANNEL_URL_RE.match(it):
             kinds.append("channel")
@@ -138,7 +144,7 @@ def analyze_input(text: str) -> InputAnalysis:
         )
 
     if unique == {"video"}:
-        return InputAnalysis("urls", raw_items, f"{len(raw_items)} YouTube video URL(s) — will download then transcribe")
+        return InputAnalysis("urls", raw_items, f"{len(raw_items)} video URL(s) — will download then transcribe")
 
     if unique == {"channel"} and len(raw_items) == 1:
         return InputAnalysis("channel", raw_items, "YouTube channel — will parse, download, then transcribe")
@@ -147,7 +153,7 @@ def analyze_input(text: str) -> InputAnalysis:
         return InputAnalysis("playlist", raw_items, "YouTube playlist — will parse, download, then transcribe")
 
     if "unknown" in unique:
-        return InputAnalysis("unknown", raw_items, "Some lines aren't recognised. Use a channel handle, video URLs, or local file paths.")
+        return InputAnalysis("unknown", raw_items, "Some lines aren't recognised. Use a channel handle, YouTube / Instagram video URLs, or local file paths.")
 
     return InputAnalysis(
         "mixed", raw_items,
@@ -192,7 +198,7 @@ class UnifiedTab(QWidget):
 
         hint = QLabel(
             "Paste a channel (@name or URL), a playlist URL, one or more "
-            "video URLs, or drag & drop audio/video files."
+            "YouTube / Instagram video URLs, or drag & drop audio/video files."
         )
         hint.setStyleSheet("color: #888;")
         hint.setWordWrap(True)
@@ -203,6 +209,7 @@ class UnifiedTab(QWidget):
             "@channelname\n"
             "https://www.youtube.com/playlist?list=...\n"
             "https://www.youtube.com/watch?v=...\n"
+            "https://www.instagram.com/reel/...\n"
             "/path/to/your/file.mp4\n"
             "(or drop files here)"
         )
@@ -222,10 +229,17 @@ class UnifiedTab(QWidget):
         self.step_parse = QCheckBox("Parse channel")
         self.step_download = QCheckBox("Download")
         self.step_transcribe = QCheckBox("Transcribe")
+        self.step_frames = QCheckBox("Frames + OCR")
+        self.step_frames.setToolTip(
+            "Key frames on every scene change plus the text on them (macOS OCR), "
+            "lined up with a timed transcript in <name>.frames.md.\n"
+            "Needs the video, so Audio only and Prefer subtitles are off while this is on."
+        )
         self.step_parse.setChecked(True)
         self.step_download.setChecked(True)
         self.step_transcribe.setChecked(True)
-        for cb in (self.step_parse, self.step_download, self.step_transcribe):
+        self.step_frames.setChecked(bool(cfg.get("extract_frames", False)))
+        for cb in (self.step_parse, self.step_download, self.step_transcribe, self.step_frames):
             sbox.addWidget(cb)
         sbox.addStretch(1)
         root.addWidget(steps_box)
@@ -287,10 +301,15 @@ class UnifiedTab(QWidget):
         dl_row.addWidget(self.prefer_subtitles)
         dl_row.addStretch(1)
         obox.addLayout(dl_row)
+        self.step_frames.toggled.connect(
+            lambda checked: config.set_value("extract_frames", bool(checked))
+        )
+        self.step_frames.toggled.connect(self._sync_frames_options)
+        self._sync_frames_options(self.step_frames.isChecked())
 
         # Cookies from browser (bypass YouTube anti-bot / age restrictions)
         cookies_row = QHBoxLayout()
-        cookies_row.addWidget(QLabel("YouTube cookies from:"))
+        cookies_row.addWidget(QLabel("Browser cookies from:"))
         self.cookies_combo = QComboBox()
         for label, code in BROWSERS:
             self.cookies_combo.addItem(label, code)
@@ -299,7 +318,8 @@ class UnifiedTab(QWidget):
             lambda _: config.set_value("cookies_from_browser", self.cookies_combo.currentData())
         )
         cookies_row.addWidget(self.cookies_combo)
-        cookies_hint = QLabel("(set if YouTube asks 'are you human?' or for age-restricted videos)")
+        cookies_hint = QLabel("(set if YouTube asks 'are you human?', for age-restricted videos, "
+                              "or Instagram posts that need a login)")
         cookies_hint.setStyleSheet("color: #888;")
         cookies_row.addWidget(cookies_hint)
         cookies_row.addStretch(1)
@@ -367,6 +387,13 @@ class UnifiedTab(QWidget):
         path = QFileDialog.getExistingDirectory(self, "Save to", self.dest_path.text())
         if path:
             self.dest_path.setText(path)
+
+    def _sync_frames_options(self, checked: bool) -> None:
+        """Frames need the video itself: audio-only and subtitle-first downloads
+        would leave nothing to take frames from. Greyed out, not unchecked, so
+        the user's saved choice comes back when Frames is turned off."""
+        for cb in (self.audio_only, self.prefer_subtitles):
+            cb.setEnabled(not checked)
 
     def _refresh_backend_label(self) -> None:
         if self.low_power.isChecked():
@@ -478,6 +505,8 @@ class UnifiedTab(QWidget):
         dest_path.mkdir(parents=True, exist_ok=True)
 
         steps: list[tuple[str, str, list[str]]] = []
+        frames = self.step_frames.isChecked()
+        targets = list(analysis.items) if analysis.kind == "files" else [str(dest_path)]
 
         # --- Parse step ---
         links_path = dest_path / "links.txt"
@@ -504,11 +533,11 @@ class UnifiedTab(QWidget):
         # --- Download step ---
         if self.step_download.isChecked() and analysis.kind in ("channel", "playlist", "urls"):
             download_args = ["-o", str(dest_path)]
-            if self.audio_only.isChecked():
+            if self.audio_only.isChecked() and not frames:
                 download_args.append("--audio-only")
             if self.force_redownload.isChecked():
                 download_args.append("--force")
-            if self.prefer_subtitles.isChecked():
+            if self.prefer_subtitles.isChecked() and not frames:
                 download_args.append("--prefer-subtitles")
                 lang = self.language_combo.currentData()
                 if lang:
@@ -532,11 +561,7 @@ class UnifiedTab(QWidget):
 
         # --- Transcribe step ---
         if self.step_transcribe.isChecked():
-            t_args: list[str] = []
-            if analysis.kind == "files":
-                t_args = list(analysis.items)
-            else:
-                t_args = [str(dest_path)]
+            t_args: list[str] = list(targets)
 
             lang = self.language_combo.currentData()
             if lang:
@@ -552,9 +577,24 @@ class UnifiedTab(QWidget):
                 t_args += ["--model", cfg["faster_whisper_model"]]
             if cfg.get("faster_whisper_compute_type"):
                 t_args += ["--compute-type", cfg["faster_whisper_compute_type"]]
-            if self.delete_after.isChecked():
+            if frames:
+                t_args.append("--srt")  # the speech column of the frames timeline
+            elif self.delete_after.isChecked():
                 t_args.append("--delete-after")
 
             steps.append(("transcribe", str(script_path("transcribe.py")), t_args))
+
+        # --- Frames step (+ the media cleanup it postpones) ---
+        if frames:
+            f_args = list(targets)
+            lang = self.language_combo.currentData()
+            if lang:
+                f_args += ["--language", lang]
+            steps.append(("frames", str(script_path("frames.py")), f_args))
+            # Transcribe can't delete the video when frames still need it, so the
+            # deletion runs last, only for media that has its .txt.
+            if self.delete_after.isChecked():
+                steps.append(("cleanup", str(script_path("transcribe.py")),
+                              [*targets, "--cleanup-only"]))
 
         return steps

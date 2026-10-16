@@ -25,6 +25,7 @@ DEFAULTS: dict[str, Any] = {
     "faster_whisper_model": "large-v3",
     "faster_whisper_compute_type": "int8",
     "delete_media_after_transcribe": False,
+    "extract_frames": False,  # key frames + OCR timeline (frames.py); needs video
     "cookies_from_browser": "none",  # "none" | chrome | safari | firefox | brave | edge | ...
     "window_geometry": None,
 }

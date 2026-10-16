@@ -1,4 +1,6 @@
 yt-dlp[default]
 platformdirs
 faster-whisper
+numpy
 mlx-whisper ; platform_machine == 'arm64' and sys_platform == 'darwin'
+pyobjc-framework-Vision ; sys_platform == 'darwin'

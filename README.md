@@ -1,16 +1,17 @@
 # TranscribeTool
 
-A small toolkit for scraping, downloading, and transcribing YouTube content. Ships as:
+A small toolkit for scraping, downloading, and transcribing YouTube (and Instagram) content. Ships as:
 
 - A **desktop GUI** (PySide6) — paste a channel / URLs / `.txt`, toggle options, watch live progress. `./run-gui.sh`
-- Four **composable shell scripts** that share one `.venv`:
+- Five **composable shell scripts** that share one `.venv`:
 
 | Script | What it does |
 |---|---|
 | `parse.sh` | Scrape a channel → list every video URL (videos + shorts + streams) into `links.txt` |
-| `download.sh` | Download YouTube URLs as MP4 (or `.m4a` with `--audio-only`) via [yt-dlp](https://github.com/yt-dlp/yt-dlp) |
+| `download.sh` | Download YouTube or Instagram URLs as MP4 (or `.m4a` with `--audio-only`) via [yt-dlp](https://github.com/yt-dlp/yt-dlp) |
 | `transcribe.sh` | Batch transcribe a folder of media — uses [mlx-whisper](https://github.com/ml-explore/mlx-examples/tree/main/whisper) on Apple Silicon, [faster-whisper](https://github.com/SYSTRAN/faster-whisper) elsewhere |
-| `pipeline.sh` | Convenience wrapper that runs all three back-to-back |
+| `frames.sh` | Key frames from videos + the text on them (macOS OCR), lined up with the timed transcript |
+| `pipeline.sh` | Convenience wrapper that runs parse → download → transcribe back-to-back (`--frames` adds the frames step) |
 
 ## Setup
 
@@ -36,6 +37,10 @@ Launch with `./run-gui.sh` (installs PySide6 on first run if missing). The windo
 - **Download** — paste URLs or pick a `.txt`, toggle audio-only, pick destination.
 - **Transcribe** — pick a file or folder, pick a language, toggle **Low power mode** (forces `faster-whisper` to save battery at the cost of speed).
 - **Pipeline** — parse → download → transcribe chained in one click.
+
+The **Frames + OCR** step adds key frames and on-screen text (see [Frames + OCR](#4-frames--ocr)).
+While it is on, *Audio only* and *Prefer subtitles* are greyed out — frames need the video — the
+transcribe step also writes a timed `.srt`, and *Delete media* waits until the frames are done.
 
 A shared log pane streams live subprocess output. `Cmd+,` opens Preferences (default save folder, default language, Performance: Fast vs Low power). Settings persist at `~/Library/Application Support/TranscribeTool/config.json` (macOS) or `%APPDATA%\TranscribeTool\config.json` (Windows).
 
@@ -69,7 +74,14 @@ Accepts `@handle`, full channel URL, or a tab URL (`/videos`, `/shorts`, `/strea
 ./download.sh "URL1" "URL2" "URL3"
 ./download.sh -o ~/Downloads links.txt
 ./download.sh --audio-only links.txt     # m4a, ~10x smaller — ideal for transcription
+./download.sh "https://www.instagram.com/reel/POST_ID/"   # Instagram posts, reels, IGTV
 ```
+
+**Instagram:** single posts, reels and IGTV links work (the GUI recognises them too); profiles
+don't — yt-dlp's Instagram profile extractor is marked broken. Many posts only open when logged
+in: pass `--cookies-from-browser chrome` (GUI: *Browser cookies from*) with a browser where you're
+signed into Instagram. Files are named `<account> <date> [<post id>]`, since every Instagram title
+is just "Video by <account>". Subtitle-first (`--prefer-subtitles`) is skipped for non-YouTube links.
 
 Output folder defaults to the folder of the `.txt` file (or cwd). Files saved as `<video_title>.mp4` (or `.m4a` with `--audio-only`). See the per-video progress + summary at the end; exit code 1 if any download failed.
 
@@ -82,6 +94,9 @@ Output folder defaults to the folder of the `.txt` file (or cwd). Files saved as
 ```
 
 Recursively finds media files, splits anything >10 min into 10-min chunks to keep RAM under control, writes a `.txt` transcript next to each media file. Progress is saved in `.transcribe_done.log` inside the target folder — re-run the same command to resume after a crash.
+
+Add `--srt` to also write a timed transcript `<name>.srt` (the frames step lines frames up
+against it). With `--srt`, a file that has a `.txt` but no `.srt` is transcribed again.
 
 Pick a smaller model when quality can suffer: `--model tiny|base|small|medium|large-v3`
 (default `large-v3`, or set `WHISPER_MODEL`). `tiny` is 71 MB against 2.9 GB.
@@ -107,14 +122,58 @@ Two guards live in `transcribe.py`:
 > Fix a bug in one, copy to the other — they were forked once and silently drifted apart.
 > It must stay Python 3.9-compatible (pako's skill venv is the system Python).
 
-### 4. Full pipeline
+### 4. Frames + OCR
+
+```bash
+./download.sh links.txt -o ~/videos/lectures             # video, not --audio-only
+./transcribe.sh ~/videos/lectures --srt                  # .txt + timed .srt
+./frames.sh ~/videos/lectures                            # key frames + OCR + timeline
+./frames.sh lecture.mp4 --language ar                    # text on screen is Arabic
+./frames.sh lecture.mp4 --ocr-langs ar-SA,ru-RU          # several scripts, in priority order
+```
+
+For each video `<name>.mp4` it writes:
+
+| Output | What's in it |
+|---|---|
+| `<name>_frames/HH-MM-SS.jpg` | A frame on every scene change, plus at least one every 30 s (`--interval`; tighter for short videos, so a reel still gets ~6) so slow scrolls and slides that build up bullet by bullet are caught. Repeats are removed — see below. |
+| `<name>_frames/index.json` | Time, file and OCR lines per frame — for scripts |
+| `<name>.frames.md` | The timeline: each frame, the text on screen, and what was said until the next frame (from `<name>.srt`) |
+
+**Repeats are removed before anything reads the frames.** Each frame is compared with every
+screen kept so far: where did the picture change, and is there *new text* in that area? A cursor,
+a presenter's camera or a loading spinner changes pixels but no text — a repeat. A new popup tab,
+a typed-in field or an error toast brings new text — kept. A repeat of the screen that's still up
+is folded into its section (which then shows the newest picture, so a slide that built up appears
+complete); going back to an earlier screen keeps its place in the timeline as *"Same screen as
+HH:MM:SS"* with its speech, but no second image. On a 17-min screen recording this removed 22 of 90
+frames; on slides with a presenter inset, everything but one frame per slide.
+
+Lines that are on most frames (browser chrome, a channel logo, a slide footer) are listed once at
+the top of the `.md` instead of under every frame. Order doesn't matter: run frames before the
+`.srt` exists and re-run it later — it then only re-renders the `.md`, reusing frames and OCR.
+
+Tuning: `--scene 0.15` catches smaller changes (default `0.25`), `--interval 0` keeps scene changes
+only, `--max-frames` caps a video (default 400), `--no-ocr` only extracts frames, `--force` redoes
+them. A 17-minute 1080p screen recording takes ~1.5 min: ~25 s to pick frames, ~0.4–0.7 s of OCR per frame.
+
+OCR is the macOS **Vision** framework via `pyobjc-framework-Vision` (installed by `install.sh` on
+macOS): offline, free, ~250 MB peak — so it does **not** take the Whisper lock. Languages include
+ru, en, uk, ar, tr, de, fr, es (no Kazakh — Cyrillic Kazakh reads through Russian). On other
+systems frames are still extracted, just without text.
+
+Videos downloaded earlier with `--audio-only` are already in `.yt-dlp-archive.txt`, so a plain
+re-run skips them — use `download.sh --force` (GUI: *Force re-download*) to fetch them as video.
+
+### 5. Full pipeline
 
 ```bash
 ./pipeline.sh @channelname ~/videos/channelname
 ./pipeline.sh @channelname ~/videos/channelname --limit 3    # smoke test
+./pipeline.sh @channelname ~/videos/channelname --frames     # + frames, OCR, timed .srt
 ```
 
-Writes `links.txt`, downloads audio-only (`.m4a`) by default since the next step transcribes them, then runs mlx-whisper over everything — all under `~/videos/channelname/`.
+Writes `links.txt`, downloads audio-only (`.m4a`) by default since the next step transcribes them, then runs mlx-whisper over everything — all under `~/videos/channelname/`. With `--frames` it downloads video instead, adds `--srt` to the transcription and finishes with `frames.sh`.
 
 ## Project layout
 
@@ -129,7 +188,8 @@ transcribe-tool/
 ├── pyproject.toml          # project metadata, extras, PyInstaller entry
 ├── parse.sh / parse.py     # channel → links.txt (yt-dlp extract_flat)
 ├── download.sh / .py       # links → media files (yt-dlp, audio-only supported)
-├── transcribe.sh / .py     # media → .txt transcripts (mlx / faster-whisper)
+├── transcribe.sh / .py     # media → .txt transcripts (mlx / faster-whisper), --srt for timed
+├── frames.sh / frames.py   # video → key frames + OCR → <name>.frames.md timeline
 ├── pipeline.sh             # parse + download + transcribe in sequence
 ├── packaging/              # PyInstaller spec, ffmpeg fetch, DMG builder
 ├── docs/                   # GitHub Pages landing page

@@ -24,6 +24,10 @@ except Exception:  # pragma: no cover
 # Fix bugs here and copy across.
 
 
+_YOUTUBE_URL = re.compile(r"^https?://(?:[\w-]+\.)?(?:youtube\.com|youtu\.be)/", re.IGNORECASE)
+_INSTAGRAM_URL = re.compile(r"^https?://(?:www\.)?instagram\.com/", re.IGNORECASE)
+
+
 def _network_opts(output_dir, cookies_browser, cookies_file=None):
     """Shared yt-dlp options for talking to YouTube (client + JS runtime +
     cookies + output template). Used by inspection, subtitle fetch, and the
@@ -175,7 +179,9 @@ def download(url, output_dir, audio_only=False, force=False, cookies_browser=Non
              cookies_file=None, language=None, prefer_subtitles=False):
     archive = os.path.join(output_dir, ".yt-dlp-archive.txt")
 
-    if prefer_subtitles:
+    # Subtitle-first is a YouTube feature; elsewhere it would only cost an extra
+    # request (Instagram rate-limits hard) before the download it falls back to.
+    if prefer_subtitles and _YOUTUBE_URL.match(url):
         title = _try_subtitle_first(url, output_dir, language, cookies_browser,
                                     cookies_file, archive, force)
         if title is not None:
@@ -185,8 +191,14 @@ def download(url, output_dir, audio_only=False, force=False, cookies_browser=Non
     opts.update({"quiet": False, "no_warnings": False, "overwrites": False})
     if not force:
         opts["download_archive"] = archive
+    if _INSTAGRAM_URL.match(url):
+        # Instagram titles are all "Video by <user>"; account + date + post id reads
+        # better and stays unique. The [id] suffix matches the YouTube naming.
+        opts["outtmpl"] = os.path.join(
+            output_dir, "%(channel,uploader_id)s %(upload_date>%Y-%m-%d)s [%(id)s].%(ext)s")
     if audio_only:
-        opts["format"] = "bestaudio[ext=m4a]/bestaudio"
+        # `/best`: some posts (silent Instagram reels) have no separate audio track.
+        opts["format"] = "bestaudio[ext=m4a]/bestaudio/best"
     else:
         opts["format"] = "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best"
         opts["merge_output_format"] = "mp4"
@@ -210,11 +222,12 @@ def read_links_from_file(filepath):
 def parse_args():
     parser = argparse.ArgumentParser(
         prog="download.sh",
-        description="Download YouTube videos via yt-dlp.",
+        description="Download YouTube / Instagram videos via yt-dlp.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""\
 Examples:
   ./download.sh "https://youtu.be/VIDEO_ID"
+  ./download.sh "https://www.instagram.com/reel/POST_ID/"
   ./download.sh "URL1" "URL2" "URL3"
   ./download.sh links.txt
   ./download.sh -o ~/Downloads "URL1" "URL2"
@@ -225,7 +238,8 @@ Examples:
     parser.add_argument(
         "inputs",
         nargs="+",
-        help="YouTube URLs and/or paths to .txt files containing URLs",
+        help="Video URLs (YouTube, Instagram posts/reels, anything yt-dlp supports) "
+             "and/or paths to .txt files containing URLs",
     )
     parser.add_argument(
         "-o", "--output",
@@ -247,9 +261,9 @@ Examples:
         "--cookies-from-browser",
         default=None,
         choices=["chrome", "safari", "firefox", "brave", "edge", "chromium", "opera", "vivaldi"],
-        help="Use cookies from a browser where you're signed into YouTube. "
-             "Bypasses 'Sign in to confirm you're not a bot' errors and "
-             "lets you download age-restricted videos.",
+        help="Use cookies from a browser where you're signed in. "
+             "Bypasses YouTube's 'Sign in to confirm you're not a bot' errors, "
+             "unlocks age-restricted videos, and Instagram posts that need a login.",
     )
     parser.add_argument(
         "--cookies",

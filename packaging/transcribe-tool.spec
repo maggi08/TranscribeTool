@@ -15,11 +15,12 @@ IS_APPLE_SILICON = IS_MACOS and platform.machine() == "arm64"
 
 
 # ---------------------------------------------------------------- data files
-# Ship the three scripts alongside the frozen app so paths.py can find them.
+# Ship the CLI scripts alongside the frozen app so paths.py can find them.
 datas = [
     (str(PROJECT_ROOT / "parse.py"), "."),
     (str(PROJECT_ROOT / "download.py"), "."),
     (str(PROJECT_ROOT / "transcribe.py"), "."),
+    (str(PROJECT_ROOT / "frames.py"), "."),
 ]
 
 
@@ -46,10 +47,20 @@ hiddenimports = [
     "yt_dlp",
     "faster_whisper",
     "platformdirs",
+    # The CLI scripts ship as data files, so PyInstaller cannot see their imports —
+    # stdlib modules nothing else in the app pulls in must be listed by hand.
+    "numpy",
+    "bisect",
+    "difflib",
+    "tempfile",
+    "urllib.parse",
 ]
 # Only try to pack mlx on Apple Silicon; it doesn't exist elsewhere.
 if IS_APPLE_SILICON:
     hiddenimports += ["mlx", "mlx_whisper"]
+# frames.py OCR (macOS Vision) — imported lazily, so PyInstaller cannot see it.
+if IS_MACOS:
+    hiddenimports += ["objc", "Foundation", "Vision"]
 
 
 # ----------------------------------------------------------------- analysis

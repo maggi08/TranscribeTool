@@ -10,12 +10,15 @@ class PipelineRunner(QObject):
     output = Signal(str)
     progress = Signal(dict)
     started = Signal()
-    step_changed = Signal(str)  # "parse" | "download" | "transcribe"
+    step_changed = Signal(str)  # "parse" | "download" | "transcribe" | "frames" | "cleanup"
     finished = Signal(int)      # 0 on full success, else exit code of failing step
 
     # Steps that should continue the pipeline even if their exit code is non-zero.
-    # Download partial failures shouldn't stop us from transcribing what did land.
-    _CONTINUE_ON_ERROR = {"download"}
+    # Download partial failures shouldn't stop us from transcribing what did land,
+    # and one failed transcription shouldn't cost every other video its frames.
+    # "frames" is deliberately NOT here: the cleanup step after it deletes media,
+    # and a video whose frames failed must survive for a retry.
+    _CONTINUE_ON_ERROR = {"download", "transcribe"}
 
     def __init__(self, parent: QObject | None = None):
         super().__init__(parent)

@@ -69,6 +69,8 @@ _STEP_LABELS = {
     "parse": "Парсинг",
     "download": "Загрузка",
     "transcribe": "Транскрипция",
+    "frames": "Кадры",
+    "cleanup": "Очистка",
 }
 
 
