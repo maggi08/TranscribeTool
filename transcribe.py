@@ -386,6 +386,19 @@ def _probe_duration(audio: Path) -> int | None:
     return int(seconds) if seconds is not None else None
 
 
+def _lacks_audio(media: Path) -> bool:
+    """True only when ffprobe read the file fine and found no audio stream at all
+    (a silent Instagram reel, a screen recording without a mic). Whisper would
+    crash on it with an unhelpful IndexError. An unreadable file returns False, so
+    it still fails loudly instead of being skipped quietly."""
+    proc = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "a",
+         "-show_entries", "stream=index", "-of", "csv=p=0", str(media)],
+        capture_output=True, text=True,
+    )
+    return proc.returncode == 0 and not proc.stdout.strip()
+
+
 def _probe_seconds(media: Path) -> float | None:
     """Exact duration in seconds, or None if ffprobe could not tell."""
     try:
@@ -522,6 +535,10 @@ def _transcribe_file(backend: WhisperBackend, audio: Path, language: str | None,
         print(f"Skipping (already transcribed): {audio.name}")
         progress.mark_done(audio)
         _cleanup_media()
+        return "skipped"
+
+    if _lacks_audio(audio):
+        print(f"Skipping (no audio track): {audio.name}")
         return "skipped"
 
     # Re-check per file: a long batch fills the disk itself (downloads, chunks, .txt),

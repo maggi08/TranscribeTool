@@ -31,6 +31,12 @@ def _run_cli_script() -> int:
 
 
 def main() -> int:
+    # In the frozen .app, multiprocessing helpers (faster-whisper's resource
+    # tracker) are started by re-running THIS binary with `-B -S -I -c ...`.
+    # Without freeze_support() those land in the GUI branch below and sit
+    # there as a hidden second instance that never exits.
+    import multiprocessing
+    multiprocessing.freeze_support()
     if len(sys.argv) >= 2 and sys.argv[1] == "--cli":
         return _run_cli_script()
     from transcribe_tool.main import main as gui_main
