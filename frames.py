@@ -25,6 +25,7 @@ import difflib
 import json
 import math
 import re
+import select
 import shutil
 import subprocess
 import sys
@@ -222,7 +223,7 @@ def _make_ocr(languages: list[str], auto_detect: bool):
             if auto_detect and hasattr(req, "setAutomaticallyDetectsLanguage_"):
                 req.setAutomaticallyDetectsLanguage_(True)
             handler = Vision.VNImageRequestHandler.alloc().initWithURL_options_(
-                NSURL.fileURLWithPath_(str(path)), {})
+                NSURL.fileURLWithPath_(str(path)), None)  # {} raises "key does not exist" on macOS 27
             ok, err = handler.performRequests_error_([req], None)
             if not ok:
                 raise RuntimeError(str(err))
@@ -245,6 +246,71 @@ def _make_ocr(languages: list[str], auto_detect: bool):
 
     ocr.languages = languages
     return ocr
+
+
+OCR_TIMEOUT = 30  # seconds for one frame; a deadlocked Vision call never returns
+
+
+class _OcrWorker:
+    """ocr(path) run in a child process that is killed and replaced when a call hangs.
+
+    On macOS 27 VNRecognizeTextRequest sometimes never returns — a semaphore inside
+    TextRecognition waits forever, after a hundred or so frames in one process. The
+    same frame reads fine in a fresh process, and a hung call can only be stopped by
+    killing its process.
+    """
+
+    def __init__(self, languages: list[str], auto_detect: bool):
+        self.languages = languages
+        self._cmd = [sys.executable, str(Path(__file__).resolve()), "--ocr-worker",
+                     ",".join(languages)] + (["--ocr-auto"] if auto_detect else [])
+        self._proc: subprocess.Popen | None = None
+
+    def close(self) -> None:
+        if self._proc is not None:
+            self._proc.kill()
+            self._proc.wait()
+            self._proc = None
+
+    def _ask(self, path: Path) -> list:
+        if self._proc is None or self._proc.poll() is not None:
+            self._proc = subprocess.Popen(
+                self._cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, text=True, encoding="utf-8", bufsize=1)
+        self._proc.stdin.write(f"{path}\n")
+        self._proc.stdin.flush()
+        # One request, one reply line: nothing is left in the pipe's read buffer, so
+        # select on the raw fd sees exactly whether the reply has arrived.
+        ready, _, _ = select.select([self._proc.stdout], [], [], OCR_TIMEOUT)
+        line = self._proc.stdout.readline() if ready else ""
+        if not line:
+            self.close()
+            raise TimeoutError(f"no answer in {OCR_TIMEOUT} s" if not ready else "worker exited")
+        reply = json.loads(line)
+        if "error" in reply:
+            raise RuntimeError(reply["error"])
+        return [(text, tuple(box)) for text, box in reply["rows"]]
+
+    def __call__(self, path: Path) -> list:
+        try:
+            return self._ask(path)
+        except TimeoutError:
+            return self._ask(path)  # a fresh process reads the same frame fine
+
+
+def _ocr_worker_main(argv: list[str]) -> None:
+    """Child side of _OcrWorker: a frame path per stdin line → one JSON line on stdout."""
+    out, sys.stdout = sys.stdout, sys.stderr  # keep stray prints off the reply channel
+    ocr = _make_ocr(argv[0].split(","), auto_detect="--ocr-auto" in argv[1:])
+    for line in sys.stdin:
+        try:
+            if ocr is None:
+                raise RuntimeError("OCR unavailable")
+            reply = {"rows": [[text, list(box)] for text, box in ocr(Path(line.rstrip("\n")))]}
+        except Exception as e:
+            reply = {"error": str(e)}
+        out.write(json.dumps(reply, ensure_ascii=False) + "\n")
+        out.flush()
 
 
 # ---------------------------------------------------------------------------
@@ -296,7 +362,8 @@ def _same_screen(a: dict, b: dict, grid_a: np.ndarray, grid_b: np.ndarray,
     share = changed.mean()
     if share > MAX_CHANGED:
         return False
-    if not have_text:
+    # A frame whose OCR failed has no lines, which would read as "no text changed".
+    if not have_text or not (a.get("read", True) and b.get("read", True)):
         return share <= NO_TEXT_MAX_CHANGED
     if share == 0:
         return True
@@ -321,7 +388,9 @@ def _drop_repeats(frames: list[dict], thumbs: np.ndarray | None, have_text: bool
     compared with ALL kept frames, newest first (see _same_screen):
       - the screen that is still up → folded into its section, which takes the NEWER
         picture: a slide that built up or a page that finished loading shows its
-        final state;
+        final state; an unread picture (no OCR) never replaces or swallows a
+        read one, and a read picture is never reduced to a reference to an
+        unread one;
       - a screen from earlier → an entry {"t", "same_as": file}, so the speech at
         that time keeps its place, but there is no second image.
     """
@@ -338,9 +407,20 @@ def _drop_repeats(frames: list[dict], thumbs: np.ndarray | None, have_text: bool
             continue
         last = entries[-1]
         if last is frames[match]:
+            if last.get("read", True) and not frame.get("read", True):
+                # An unread frame has no OCR text; folding it in would lose the
+                # text the previous frame already has, so keep that one.
+                (frames_dir / frame["file"]).unlink(missing_ok=True)
+                continue
             (frames_dir / last["file"]).unlink(missing_ok=True)
             frames[i] = entries[-1] = dict(frame, t=last["t"])
             kept[kept.index(match)] = i
+            continue
+        if frame.get("read", True) and not frames[match].get("read", True):
+            # A read frame must not become `same_as` of an unread screen: that
+            # would lose its OCR text. Keep it as its own entry.
+            entries.append(frame)
+            kept.append(i)
             continue
         (frames_dir / frame["file"]).unlink(missing_ok=True)
         if last.get("same_as") != frames[match]["file"]:
@@ -459,20 +539,23 @@ def _process(video: Path, params: dict, ocr, force: bool) -> tuple[str, str]:
         frames: list[dict] = []
         for n, (t, path) in enumerate(picked, 1):
             found: list = []
+            read = ocr is None
             if ocr is not None:
                 try:
                     found = ocr(path)
+                    read = True
                 except Exception as e:
                     print(f"  OCR failed on {path.name}: {e}")
             frames.append({"t": round(t, 3), "file": path.name,
                            "lines": [line for line, _box in found],
-                           "boxes": [box for _line, box in found]})
+                           "boxes": [box for _line, box in found], "read": read})
             if ocr is not None and (n % 25 == 0 or n == len(picked)):
                 print(f"  OCR {n}/{len(picked)}")
 
         frames = _drop_repeats(frames, thumbs, ocr is not None, partial)
         for frame in frames:
             frame.pop("boxes", None)  # only needed to find repeats
+            frame.pop("read", None)
         images = [frame for frame in frames if "file" in frame]
         print(f"  {len(images)} distinct screen(s), {len(picked) - len(images)} repeat(s) removed")
         persistent = _persistent_lines(images)
@@ -536,7 +619,13 @@ def main() -> None:
     ocr = None
     if not args.no_ocr:
         languages = _vision_languages(args.language, args.ocr_langs)
-        ocr = _make_ocr(languages, auto_detect=not (args.language or args.ocr_langs))
+        auto_detect = not (args.language or args.ocr_langs)
+        ocr = _make_ocr(languages, auto_detect)
+        # The frozen .app has no standalone python to run the worker with, and spawning
+        # its binary adds a second Dock icon (see the transcribe_tool/jobs/job_runner.py
+        # docstring), so OCR stays in-process there: NO timeout, a hung Vision call hangs the job.
+        if ocr is not None and not getattr(sys, "frozen", False):
+            ocr = _OcrWorker(ocr.languages, auto_detect)
         if ocr is None:
             print("OCR unavailable (needs macOS + pyobjc-framework-Vision: "
                   ".venv/bin/pip install pyobjc-framework-Vision) — extracting frames only.")
@@ -562,21 +651,25 @@ def main() -> None:
     total = len(plan)
     run_events.batch_start("frames", total)
     ok = failed = skipped = 0
-    for index, video in enumerate(plan, 1):
-        run_events.item_start("frames", index, total, video.name)
-        try:
-            status, note = _process(video, params, ocr, args.force)
-        except Exception as e:
-            failed += 1
-            print(f"Error on {video.name}: {e}", file=sys.stderr)
-            run_events.item_fail("frames", index, total, video.name, str(e))
-            continue
-        if status == "skipped":
-            skipped += 1
-            run_events.item_skip("frames", index, total, video.name, note)
-        else:
-            ok += 1
-            run_events.item_done("frames", index, total, video.name, note)
+    try:
+        for index, video in enumerate(plan, 1):
+            run_events.item_start("frames", index, total, video.name)
+            try:
+                status, note = _process(video, params, ocr, args.force)
+            except Exception as e:
+                failed += 1
+                print(f"Error on {video.name}: {e}", file=sys.stderr)
+                run_events.item_fail("frames", index, total, video.name, str(e))
+                continue
+            if status == "skipped":
+                skipped += 1
+                run_events.item_skip("frames", index, total, video.name, note)
+            else:
+                ok += 1
+                run_events.item_done("frames", index, total, video.name, note)
+    finally:
+        if isinstance(ocr, _OcrWorker):
+            ocr.close()
 
     run_events.summary("frames", ok, failed, skipped, total)
     print("")
@@ -586,4 +679,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:2] == ["--ocr-worker"]:
+        _ocr_worker_main(sys.argv[2:])
+    else:
+        main()
