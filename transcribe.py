@@ -58,6 +58,22 @@ MEDIA_EXTENSIONS = (
 )
 CHUNK_SECONDS = 600
 
+# Phrases Whisper invents on silence or music (training-data subtitle credits and
+# outros). A segment is dropped only when its WHOLE text is one of them; the same
+# words inside real speech stay. Bare "Музыка"/"Субтитры" are not listed: they can
+# be a real item of a spoken list.
+HALLUCINATION_PHRASES = (
+    "Продолжение следует…",
+    "Редактор субтитров А.Семкин Корректор А.Егорова",
+    "Субтитры сделал DimaTorzok",
+    "Субтитры создал DimaTorzok",
+    "Субтитры создавал DimaTorzok",
+    "Субтитры делал DimaTorzok",
+    "Субтитры создавались сообществом Amara.org",
+    "Спасибо за просмотр",
+    "Thanks for watching!",
+)
+
 DEFAULT_MLX_MODEL = "mlx-community/whisper-large-v3-mlx"
 DEFAULT_FW_MODEL = "large-v3"
 
@@ -195,6 +211,40 @@ def whisper_lock(timeout: int = LOCK_TIMEOUT):
 
 
 # ---------------------------------------------------------------------------
+# Hallucination filter
+# ---------------------------------------------------------------------------
+
+def _normalize_phrase(text: str) -> str:
+    """Case, punctuation, ellipsis and whitespace folded away: compare words only."""
+    return re.sub(r"[\W_]+", "", text.lower().replace("ё", "е"))
+
+
+_HALLUCINATIONS_NORMALIZED = frozenset(_normalize_phrase(p) for p in HALLUCINATION_PHRASES)
+
+
+def is_hallucination(text: str) -> bool:
+    """True when the whole segment text is a known Whisper hallucination."""
+    return _normalize_phrase(text) in _HALLUCINATIONS_NORMALIZED
+
+
+def _filter_hallucinations_files(txt: Path, srt: Path | None) -> None:
+    """Drop hallucinated segments from files written by the mlx_whisper CLI.
+
+    Files are rewritten only when something was dropped.
+    """
+    if txt.exists():
+        lines = txt.read_text(encoding="utf-8").splitlines()
+        kept = [ln for ln in lines if not is_hallucination(ln)]
+        if len(kept) != len(lines):
+            txt.write_text("".join(ln + "\n" for ln in kept), encoding="utf-8")
+    if srt is not None and srt.exists():
+        cues = _read_srt(srt)
+        kept_cues = [c for c in cues if not is_hallucination(c[2])]
+        if len(kept_cues) != len(cues):
+            _write_srt(srt, kept_cues)
+
+
+# ---------------------------------------------------------------------------
 # Backends
 # ---------------------------------------------------------------------------
 
@@ -269,6 +319,9 @@ class MlxBackend(WhisperBackend):
                     buggy.rename(written)
                 if work_dir != out_dir and written.exists():
                     os.replace(str(written), str(out_dir / written.name))
+            _filter_hallucinations_files(
+                out_dir / (audio.stem + ".txt"),
+                out_dir / (audio.stem + ".srt") if srt else None)
         finally:
             if work_dir != out_dir:
                 shutil.rmtree(work_dir, ignore_errors=True)
@@ -309,7 +362,7 @@ class FasterWhisperBackend(WhisperBackend):
         with out_path.open("w", encoding="utf-8") as f:
             for seg in segments:
                 text = seg.text.strip()
-                if text:
+                if text and not is_hallucination(text):
                     f.write(text + "\n")
                     cues.append((seg.start, seg.end, text))
         if srt:
