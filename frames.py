@@ -194,6 +194,13 @@ def _vision_languages(language: str | None, override: str | None) -> list[str]:
     return list(dict.fromkeys(langs))
 
 
+def _top_left_box(x: float, y: float, width: float, height: float
+                  ) -> tuple[float, float, float, float]:
+    """Vision's (x, y, w, h) with the origin at the BOTTOM-left → (x0, y0, x1, y1)
+    with the origin at the top-left, all as shares of the frame."""
+    return x, 1 - (y + height), x + width, 1 - y
+
+
 def _make_ocr(languages: list[str], auto_detect: bool):
     """Return ocr(path) -> [(line, (x0, y0, x1, y1))] in reading order, or None if
     unavailable. Boxes are 0..1 with the origin top-left, like the thumbnails."""
@@ -236,9 +243,8 @@ def _make_ocr(languages: list[str], auto_detect: bool):
                 if not text:
                     continue
                 box = obs.boundingBox()  # normalised, origin bottom-left
-                x0, x1 = box.origin.x, box.origin.x + box.size.width
-                y0 = 1 - (box.origin.y + box.size.height)
-                y1 = 1 - box.origin.y
+                x0, y0, x1, y1 = _top_left_box(box.origin.x, box.origin.y,
+                                               box.size.width, box.size.height)
                 # Band by 1% of height so words on one visual line sort left-to-right.
                 rows.append((round(y0, 2), x0, text, (x0, y0, x1, y1)))
             rows.sort()
@@ -481,6 +487,54 @@ def _write_timeline(video: Path, index: dict, frames_dir: Path, md_path: Path,
 
 
 # ---------------------------------------------------------------------------
+# <name>.frames.json — machine-readable twin of .frames.md
+# ---------------------------------------------------------------------------
+
+FRAMES_JSON_VERSION = 1
+
+
+def _build_frames_json(index: dict) -> dict | None:
+    """Per kept screen: time, OCR lines and their boxes.
+
+    Boxes are [x0, y0, x1, y1] as shares of the frame, 0..1, origin top-left (Vision's
+    bottom-left origin is flipped in _make_ocr). A `same_as` entry (a screen shown
+    before) carries the lines of the picture it points to. None when the index was
+    written by an older version that dropped the boxes.
+    """
+    frames = index.get("frames", [])
+    if any("file" in f and "boxes" not in f for f in frames):
+        return None
+    by_file = {f["file"]: f for f in frames if "file" in f}
+
+    def lines_of(frame: dict) -> list[dict]:
+        return [{"text": text, "box": [round(float(v), 4) for v in box]}
+                for text, box in zip(frame.get("lines", []), frame.get("boxes", []))]
+
+    out = []
+    for f in frames:
+        entry = {"t": f["t"]}
+        if "file" in f:
+            entry["file"] = f["file"]
+            entry["lines"] = lines_of(f)
+        else:
+            entry["same_as"] = f.get("same_as")
+            entry["lines"] = lines_of(by_file.get(f.get("same_as"), {}))
+        out.append(entry)
+    return {"version": FRAMES_JSON_VERSION, "source": index.get("source"),
+            "duration": index.get("duration"),
+            "ocr": bool(index.get("params", {}).get("ocr_languages")),
+            "frames": out}
+
+
+def _write_frames_json(index: dict, path: Path) -> bool:
+    doc = _build_frames_json(index)
+    if doc is None:
+        return False
+    path.write_text(json.dumps(doc, ensure_ascii=False, indent=1), encoding="utf-8")
+    return True
+
+
+# ---------------------------------------------------------------------------
 # Per-video flow
 # ---------------------------------------------------------------------------
 
@@ -489,6 +543,7 @@ def _process(video: Path, params: dict, ocr, force: bool) -> tuple[str, str]:
     frames_dir = video.parent / f"{video.stem}_frames"
     index_path = frames_dir / "index.json"
     md_path = video.parent / f"{video.stem}.frames.md"
+    json_path = video.parent / f"{video.stem}.frames.json"
     srt_path = video.parent / f"{video.stem}.srt"
 
     index = None
@@ -503,11 +558,15 @@ def _process(video: Path, params: dict, ocr, force: bool) -> tuple[str, str]:
 
     if index is not None:
         stale = (not md_path.exists()
+                 or (not json_path.exists() and _build_frames_json(index) is not None)
                  or (srt_path.exists() and srt_path.stat().st_mtime > md_path.stat().st_mtime))
         if not stale:
             print(f"Skipping (frames already done): {video.name}")
+            if not json_path.exists():
+                print("  .frames.json нет: индекс старый, нужен --force")
             return "skipped", "кадры уже есть"
         _write_timeline(video, index, frames_dir, md_path, srt_path)
+        _write_frames_json(index, json_path)
         print(f"  Re-rendered timeline with the current transcript: {md_path}")
         return "done", "таймлайн обновлён"
 
@@ -554,8 +613,7 @@ def _process(video: Path, params: dict, ocr, force: bool) -> tuple[str, str]:
 
         frames = _drop_repeats(frames, thumbs, ocr is not None, partial)
         for frame in frames:
-            frame.pop("boxes", None)  # only needed to find repeats
-            frame.pop("read", None)
+            frame.pop("read", None)  # boxes stay: .frames.json is written from the index
         images = [frame for frame in frames if "file" in frame]
         print(f"  {len(images)} distinct screen(s), {len(picked) - len(images)} repeat(s) removed")
         persistent = _persistent_lines(images)
@@ -578,6 +636,7 @@ def _process(video: Path, params: dict, ocr, force: bool) -> tuple[str, str]:
     shutil.rmtree(frames_dir, ignore_errors=True)
     partial.rename(frames_dir)
     _write_timeline(video, index, frames_dir, md_path, srt_path)
+    _write_frames_json(index, json_path)
     print(f"  Frames: {frames_dir}")
     print(f"  Timeline: {md_path}")
     return "done", f"кадров: {len(images)} (повторов убрано: {index['picked'] - len(images)})"

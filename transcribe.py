@@ -30,6 +30,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import fcntl
+import json
 import os
 import platform
 import re
@@ -245,6 +246,88 @@ def _filter_hallucinations_files(txt: Path, srt: Path | None) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Word timings — <name>.words.json
+# ---------------------------------------------------------------------------
+
+def _word_entry(word, start, end, prob) -> dict | None:
+    """One `{"w","start","end","p"}` record; None for an empty or untimed word."""
+    text = str(word).strip()
+    if not text or start is None or end is None:
+        return None
+    return {"w": text, "start": round(float(start), 3), "end": round(float(end), 3),
+            "p": None if prob is None else round(float(prob), 3)}
+
+
+def _build_words_doc(language: str | None, model: str, segments) -> dict:
+    """`segments`: iterable of (start, end, text, [(word, start, end, prob), ...]).
+
+    A hallucinated segment (is_hallucination) contributes neither its text nor its
+    words — the same rule that keeps it out of .txt and .srt.
+    """
+    out_segments: list[dict] = []
+    words: list[dict] = []
+    for start, end, text, seg_words in segments:
+        text = text.strip()
+        if not text or is_hallucination(text):
+            continue
+        out_segments.append({"start": round(float(start), 3), "end": round(float(end), 3),
+                             "text": text})
+        for w in seg_words or ():
+            entry = _word_entry(*w)
+            if entry is not None:
+                words.append(entry)
+    return {"language": language, "model": model, "words": words, "segments": out_segments}
+
+
+def _write_words_json(path: Path, doc: dict) -> None:
+    path.write_text(json.dumps(doc, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def _segments_from_mlx_json(data: dict):
+    for seg in data.get("segments") or []:
+        yield (seg.get("start", 0.0), seg.get("end", 0.0), seg.get("text", ""),
+               [(w.get("word"), w.get("start"), w.get("end"), w.get("probability"))
+                for w in seg.get("words") or []])
+
+
+def _read_words_json(path: Path) -> dict:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _merge_chunk_words(chunks: list[Path], chunk_dir: Path, out: Path,
+                       fallback_language: str | None = None) -> int:
+    """Concatenate per-chunk .words.json, shifted like _merge_chunk_srts.
+
+    Returns how many chunks had words. With none, nothing is written: an empty
+    .words.json (model "") would look like a real transcript with no speech.
+    """
+    have = 0
+    words: list[dict] = []
+    segments: list[dict] = []
+    language, model = fallback_language, ""
+    offset = 0.0
+    for chunk in chunks:
+        part = chunk_dir / (chunk.stem + ".words.json")
+        if part.exists():
+            have += 1
+            doc = _read_words_json(part)
+            language = language or doc.get("language")
+            model = model or doc.get("model", "")
+            for w in doc["words"]:
+                words.append(dict(w, start=round(w["start"] + offset, 3),
+                                  end=round(w["end"] + offset, 3)))
+            for s in doc["segments"]:
+                segments.append(dict(s, start=round(s["start"] + offset, 3),
+                                     end=round(s["end"] + offset, 3)))
+        length = _probe_seconds(chunk)
+        offset += length if length is not None else CHUNK_SECONDS
+    if have:
+        _write_words_json(out, {"language": language, "model": model,
+                                "words": words, "segments": segments})
+    return have
+
+
+# ---------------------------------------------------------------------------
 # Backends
 # ---------------------------------------------------------------------------
 
@@ -282,16 +365,15 @@ class MlxBackend(WhisperBackend):
 
     def transcribe_file(self, audio: Path, out_dir: Path, language: str | None,
                         srt: bool = False) -> Path:
-        # mlx_whisper takes ONE --output-format; .txt + .srt needs "all", which also
-        # writes .vtt/.tsv/.json. Those go to a private temp dir and only .txt/.srt
-        # are moved out, so a user's own `<name>.vtt` next to the media is never hit.
-        work_dir = out_dir
-        if srt:
-            work_dir = Path(tempfile.mkdtemp(prefix=".whisper-", dir=str(out_dir)))
+        # mlx_whisper takes ONE --output-format; .txt + .srt + word timings need "all",
+        # which also writes .vtt/.tsv/.json. Those go to a private temp dir and only
+        # .txt/.srt are moved out (the .json is turned into <name>.words.json), so a
+        # user's own `<name>.vtt` next to the media is never hit.
+        work_dir = Path(tempfile.mkdtemp(prefix=".whisper-", dir=str(out_dir)))
         cmd = [
             self.exe, str(audio),
             "--output-dir", str(work_dir),
-            "--output-format", "all" if srt else "txt",
+            "--output-format", "all",
             "--model", self.model,
             "--condition-on-previous-text", "False",
             "--compression-ratio-threshold", "1.8",
@@ -317,15 +399,27 @@ class MlxBackend(WhisperBackend):
                 buggy = self._buggy_output_path(audio, work_dir, ext)
                 if written != buggy and buggy.exists() and not written.exists():
                     buggy.rename(written)
-                if work_dir != out_dir and written.exists():
+                if written.exists():
                     os.replace(str(written), str(out_dir / written.name))
+            self._write_words(audio, work_dir, out_dir, language)
             _filter_hallucinations_files(
                 out_dir / (audio.stem + ".txt"),
                 out_dir / (audio.stem + ".srt") if srt else None)
         finally:
-            if work_dir != out_dir:
-                shutil.rmtree(work_dir, ignore_errors=True)
+            shutil.rmtree(work_dir, ignore_errors=True)
         return out_dir / (audio.stem + ".txt")
+
+    def _write_words(self, audio: Path, work_dir: Path, out_dir: Path,
+                     language: str | None) -> None:
+        raw = self._buggy_output_path(audio, work_dir, "json")
+        written = work_dir / (audio.stem + ".json")
+        src = written if written.exists() else raw
+        if not src.exists():
+            return
+        data = json.loads(src.read_text(encoding="utf-8"))
+        doc = _build_words_doc(data.get("language") or language, self.model,
+                               _segments_from_mlx_json(data))
+        _write_words_json(out_dir / (audio.stem + ".words.json"), doc)
 
 
 class FasterWhisperBackend(WhisperBackend):
@@ -346,7 +440,7 @@ class FasterWhisperBackend(WhisperBackend):
     def transcribe_file(self, audio: Path, out_dir: Path, language: str | None,
                         srt: bool = False) -> Path:
         model = self._load()
-        segments, _info = model.transcribe(
+        segments, info = model.transcribe(
             str(audio),
             language=language,
             initial_prompt=self.initial_prompt or None,
@@ -359,14 +453,22 @@ class FasterWhisperBackend(WhisperBackend):
         )
         out_path = out_dir / (audio.stem + ".txt")
         cues: list[tuple[float, float, str]] = []
+        raw_segments = []
         with out_path.open("w", encoding="utf-8") as f:
             for seg in segments:
                 text = seg.text.strip()
                 if text and not is_hallucination(text):
                     f.write(text + "\n")
                     cues.append((seg.start, seg.end, text))
+                raw_segments.append((seg.start, seg.end, text,
+                                     [(w.word, w.start, w.end, w.probability)
+                                      for w in seg.words or ()]))
         if srt:
             _write_srt(out_dir / (audio.stem + ".srt"), cues)
+        _write_words_json(
+            out_dir / (audio.stem + ".words.json"),
+            _build_words_doc(getattr(info, "language", None) or language,
+                             self.model_name, raw_segments))
         return out_path
 
 
@@ -645,6 +747,10 @@ def _transcribe_file(backend: WhisperBackend, audio: Path, language: str | None,
                 out.write(t.read_text(encoding="utf-8"))
         if srt:
             _merge_chunk_srts(chunks, chunk_dir, srt_path)
+        have = _merge_chunk_words(chunks, chunk_dir,
+                                  out_dir / (audio.stem + ".words.json"), language)
+        if have < total:
+            print(f"  words.json: слова есть для {have} из {total} частей")
         shutil.rmtree(chunk_dir, ignore_errors=True)
         print("  Chunks cleaned up.")
 
