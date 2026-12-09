@@ -200,6 +200,14 @@ def whisper_lock(timeout: int = LOCK_TIMEOUT):
 
 class WhisperBackend:
     name: str = "base"
+    # Optional vocabulary hint (--initial-prompt) — names/terms Whisper tends to mangle.
+    # Set once in main(); BOTH backends below pass it on (a flag applied to one backend
+    # only is silently ignored on the other — see the --model note in main()).
+    # Reach: condition_on_previous_text=False resets the prompt after the first 30 s decoding
+    # window of every call. faster-whisper additionally gets it as `hotwords`, which it adds
+    # to every window; mlx_whisper 0.4.3 has no such parameter, so for MLX the hint covers
+    # only the first ~30 s of each file or chunk.
+    initial_prompt: str | None = None
 
     def transcribe_file(self, audio: Path, out_dir: Path, language: str | None,
                         srt: bool = False) -> Path:
@@ -243,6 +251,8 @@ class MlxBackend(WhisperBackend):
         ]
         if language:
             cmd += ["--language", language]
+        if self.initial_prompt:
+            cmd += ["--initial-prompt", self.initial_prompt]
         # Lock scope = exactly the window where the 2.9 GB model is resident, i.e. this
         # subprocess. Deliberately NOT the whole batch: a multi-hour mass run would then
         # starve pako's bot, and a voice message would hang until the lock timeout instead
@@ -286,6 +296,8 @@ class FasterWhisperBackend(WhisperBackend):
         segments, _info = model.transcribe(
             str(audio),
             language=language,
+            initial_prompt=self.initial_prompt or None,
+            hotwords=self.initial_prompt or None,   # every window, not only the first (mlx has no equivalent)
             condition_on_previous_text=False,
             compression_ratio_threshold=1.8,
             temperature=0.0,
@@ -630,6 +642,13 @@ def main() -> None:
     parser.add_argument("inputs", nargs="+", help="One or more audio/video files OR folders (folders processed recursively)")
     parser.add_argument("--language", default=None, help="Language code (e.g. en, ru). Auto-detect if omitted.")
     parser.add_argument(
+        "--initial-prompt", default=None,
+        help="Vocabulary hint for Whisper (names and terms it tends to get wrong, e.g. "
+             "'Notion, Obsidian, PLI'). Passed to EITHER backend for every file or chunk, but "
+             "it steers only the first ~30 s of each call on MLX (faster-whisper also gets it "
+             "as hotwords for every window).",
+    )
+    parser.add_argument(
         "--backend", default="auto", choices=["auto", "mlx", "faster-whisper"],
         help="Whisper backend: auto (default), mlx (fast, Apple Silicon), "
              "faster-whisper (low power, cross-platform).",
@@ -703,6 +722,7 @@ def main() -> None:
     # (which always picks MlxBackend) it was silently ignored.
     model = args.model or os.environ.get("WHISPER_MODEL") or None
     backend = select_backend(args.backend, model)
+    backend.initial_prompt = args.initial_prompt or None
     if args.compute_type and isinstance(backend, FasterWhisperBackend):
         backend.compute_type = args.compute_type
     print(f"Using backend: {backend.name}")
