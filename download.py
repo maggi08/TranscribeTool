@@ -1,9 +1,12 @@
+from __future__ import annotations
+
 import argparse
 import json
 import os
 import re
 import sys
 from pathlib import Path
+from typing import Any
 
 import yt_dlp
 
@@ -28,35 +31,31 @@ _YOUTUBE_URL = re.compile(r"^https?://(?:[\w-]+\.)?(?:youtube\.com|youtu\.be)/",
 _INSTAGRAM_URL = re.compile(r"^https?://(?:www\.)?instagram\.com/", re.IGNORECASE)
 
 
-def _network_opts(output_dir, cookies_browser, cookies_file=None):
-    """Shared yt-dlp options for talking to YouTube (client + JS runtime +
-    cookies + output template). Used by inspection, subtitle fetch, and the
-    media download so they behave identically."""
-    # Pick yt-dlp YouTube clients depending on whether we have cookies:
-    # - cookies present: 'android_vr' is skipped (it doesn't support cookies),
-    #   so use 'mweb' + 'tv' + 'web' which all support cookies.
-    # - no cookies:      'ios' + 'android_vr' first (best at bypassing anti-bot
-    #   when unauthenticated), 'web' as fallback. Extra clients are just ordered
-    #   fallbacks — yt-dlp tries them in turn, so more is more resilient.
-    # YouTube now applies the n-challenge across all these clients, so a JS
-    # runtime (see js_runtimes below) is required to unlock real formats.
-    if cookies_browser or cookies_file:
-        player_clients = ["mweb", "tv", "web"]
-    else:
-        player_clients = ["ios", "android_vr", "web"]
+def _network_opts(output_dir: str, cookies_browser: str | None,
+                  cookies_file: str | None = None) -> dict[str, Any]:
+    """Shared yt-dlp options for talking to YouTube (JS runtime + cookies +
+    output template). Used by inspection, subtitle fetch, and the media
+    download so they behave identically."""
+    # No `player_client` override: yt-dlp picks YouTube clients itself — one set
+    # without cookies, another with cookies, a third without a JS runtime — and
+    # retunes them each release as YouTube changes. A pinned list goes stale: by
+    # Dec 2026 'ios' was SABR-only and 'android_vr' required a PO token, and
+    # downloads failed with HTTP 403. Keep yt-dlp up to date instead.
     opts = {
         "outtmpl": os.path.join(output_dir, "%(title).180B [%(id)s].%(ext)s"),
-        "extractor_args": {"youtube": {"player_client": player_clients}},
         # Enable JS runtimes for YouTube's n-challenge. yt-dlp enables only
         # `deno` by default; include `node` (already installed, >=23.5.0) so
         # no extra install is required. deno stays first so it's preferred if
         # present. yt-dlp probes availability and skips runtimes not installed.
         "js_runtimes": {"deno": {}, "node": {}},
     }
+
     if cookies_browser:
         opts["cookiesfrombrowser"] = (cookies_browser,)
+
     if cookies_file:
         opts["cookiefile"] = cookies_file
+
     return opts
 
 
