@@ -1,38 +1,23 @@
-"""Whisper-backend platform detection for the GUI.
+"""Whisper-backend availability for the GUI.
 
-Note: the actual transcription runs in a subprocess (`transcribe.py`). This
-module only reports what's available so the UI can show the right label and
-resolve "auto" into a concrete choice for display.
+The choice of the engine itself lives in transcribe.py (`pick_backend_name`), reached
+through `engine.planned_backend`. This module only answers "is X installed" for the
+Settings note and gives the label text.
 """
 from __future__ import annotations
 
 import importlib.util
-import platform
-import shutil
-from pathlib import Path
 
-
-def is_apple_silicon() -> bool:
-    return platform.system() == "Darwin" and platform.machine() == "arm64"
+from .engine import planned_backend
 
 
 def mlx_available() -> bool:
-    if not is_apple_silicon():
-        return False
-    if importlib.util.find_spec("mlx_whisper") is not None:
-        return True
-    return shutil.which("mlx_whisper") is not None
+    """True when the engine's own auto rule picks mlx (Apple Silicon and the CLI found)."""
+    return planned_backend("auto") == ("mlx", "")
 
 
 def faster_whisper_available() -> bool:
     return importlib.util.find_spec("faster_whisper") is not None
-
-
-def resolve_preference(preference: str) -> str:
-    """Turn "auto" into the concrete backend name that will be used."""
-    if preference == "auto":
-        return "mlx" if mlx_available() else "faster-whisper"
-    return preference
 
 
 def human_label(backend_name: str) -> str:

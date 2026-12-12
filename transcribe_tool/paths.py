@@ -75,12 +75,22 @@ def environ_with_bundled_bins(base_env: dict[str, str] | None = None) -> dict[st
     env = dict(base_env if base_env is not None else os.environ)
     sep = ";" if platform.system() == "Windows" else ":"
     bdir = bundled_bin_dir()
-    if bdir:
-        env["PATH"] = f"{bdir}{sep}{env.get('PATH', '')}"
     if platform.system() == "Darwin":
         for p in ("/opt/homebrew/bin", "/usr/local/bin"):
             if Path(p).exists() and p not in env.get("PATH", "").split(sep):
                 env["PATH"] = f"{p}{sep}{env.get('PATH', '')}"
+    if bdir:
+        # Idempotent: drop earlier copies, then put the bundled dir first (it must win over Homebrew).
+        rest = [p for p in env.get("PATH", "").split(sep) if p and p != str(bdir)]
+        env["PATH"] = sep.join([str(bdir), *rest])
     env.setdefault("PYTHONUNBUFFERED", "1")
     env.setdefault("PYTHONIOENCODING", "utf-8")
     return env
+
+
+def apply_bundled_bins() -> None:
+    """Put `environ_with_bundled_bins()` into this process's environment.
+
+    Called at GUI start and before every job, so the labels and the jobs see the same PATH.
+    """
+    os.environ.update(environ_with_bundled_bins())

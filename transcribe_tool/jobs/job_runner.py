@@ -172,8 +172,7 @@ class JobRunner(QObject):
             return
 
         # Make sure PATH includes our bundled ffmpeg for the in-process script run too
-        for k, v in paths.environ_with_bundled_bins().items():
-            os.environ[k] = v
+        paths.apply_bundled_bins()
         # Tell the CLI scripts to emit machine-readable progress events, which
         # _SignalWriter routes to the progress pane (and strips from the full log).
         os.environ["TRANSCRIBE_UI_EVENTS"] = "1"

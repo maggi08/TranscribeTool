@@ -35,7 +35,7 @@ Launch with `./run-gui.sh` (installs PySide6 on first run if missing). The windo
 
 - **Parse channel** — channel handle/URL, tab selection, per-tab limit, output file.
 - **Download** — paste URLs or pick a `.txt`, toggle audio-only, pick destination.
-- **Transcribe** — pick a file or folder, pick a language, toggle **Low power mode** (forces `faster-whisper` to save battery at the cost of speed).
+- **Transcribe** — pick a file or folder, pick a language, toggle **Low power mode** (forces `faster-whisper` to save battery at the cost of speed). With language **Kazakh** and *Preferences → Model* left at `large-v3`, the Kazakh model (`kk-turbo`) is used once converted; the engine label shows the model that will really run.
 - **Pipeline** — parse → download → transcribe chained in one click.
 
 The **Frames + OCR** step adds key frames and on-screen text (see [Frames + OCR](#4-frames--ocr)).

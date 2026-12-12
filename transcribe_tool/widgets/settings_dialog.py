@@ -80,10 +80,16 @@ class SettingsDialog(QDialog):
         root.addWidget(perf)
 
         # faster-whisper detail
-        fw = QGroupBox("faster-whisper model")
+        fw = QGroupBox("Model")
         fw_form = QFormLayout(fw)
-        self.fw_model = QLineEdit(cfg.get("faster_whisper_model") or "large-v3")
-        fw_form.addRow("Model:", self.fw_model)
+        self.fw_model = QLineEdit(cfg.get("faster_whisper_model") or config.DEFAULTS["faster_whisper_model"])
+        fw_form.addRow("Name:", self.fw_model)
+        model_hint = QLabel(
+            "Leave large-v3 to let the language decide (Kazakh uses kk-turbo once it is "
+            "converted), or type a model name, a repo id or a local folder.")
+        model_hint.setStyleSheet("color: #666;")
+        model_hint.setWordWrap(True)
+        fw_form.addRow("", model_hint)
         self.fw_compute = QLineEdit(cfg.get("faster_whisper_compute_type") or "int8")
         fw_form.addRow("Compute type:", self.fw_compute)
         root.addWidget(fw)
@@ -123,7 +129,7 @@ class SettingsDialog(QDialog):
         cfg["transcribe_after_download"] = self.transcribe_after.isChecked()
         cfg["default_limit"] = self.limit_spin.value() or None
         cfg["whisper_backend"] = "faster-whisper" if self.radio_low.isChecked() else "auto"
-        cfg["faster_whisper_model"] = self.fw_model.text().strip() or "large-v3"
+        cfg["faster_whisper_model"] = self.fw_model.text().strip() or config.DEFAULTS["faster_whisper_model"]
         cfg["faster_whisper_compute_type"] = self.fw_compute.text().strip() or "int8"
         config.save(cfg)
         self.accept()

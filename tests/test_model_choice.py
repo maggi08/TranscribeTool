@@ -205,3 +205,18 @@ def test_main_passes_the_normalised_language_to_the_engine(
     transcribe.main()
 
     assert seen == [expected]
+
+
+@pytest.mark.parametrize("backend_name", ["mlx", "faster-whisper"])
+def test_resolve_model(models_dir, backend_name):
+    resolve = transcribe.resolve_model
+    assert resolve("ru", None, None, backend_name) == (None, "")
+    assert resolve("kk", "small", None, backend_name) == ("small", "")
+    # implicit kk without a folder: falls back to the default, with the reason
+    name, note = resolve("kk", None, None, backend_name)
+    assert name is None and "Kazakh model folder not found" in note
+    # explicit kk without a folder: raises
+    with pytest.raises(transcribe.ModelFolderMissing):
+        resolve("ru", "kk-turbo", None, backend_name)
+    make_kk_folders(models_dir)
+    assert resolve("kk", None, None, backend_name) == ("kk-turbo", "")

@@ -169,6 +169,25 @@ def choose_model(language: str | None, cli_model: str | None = None,
     return None, False
 
 
+def resolve_model(language: str | None, cli_model: str | None, env_model: str | None,
+                  backend_name: str) -> tuple[str | None, str]:
+    """(model to run on `backend_name`, note) — `choose_model` plus the kk fallback.
+
+    name None = the backend default (large-v3). note is empty unless the implicit
+    kk-turbo fell back to large-v3 because its folder is missing; it is then the reason.
+    An explicit kk-turbo without its folder raises ModelFolderMissing.
+    """
+    name, explicit = choose_model(language, cli_model, env_model)
+    if name == KK_ALIAS:
+        try:
+            _kk_folder(backend_name)
+        except ModelFolderMissing as e:
+            if explicit:
+                raise
+            return None, str(e)
+    return name, ""
+
+
 def _is_local_path(name: str) -> bool:
     return "/" in name and Path(name).expanduser().exists()
 
@@ -589,29 +608,34 @@ def _find_mlx_whisper() -> str | None:
     return shutil.which("mlx_whisper")
 
 
+def pick_backend_name(preference: str = "auto") -> str:
+    """The backend `select_backend` will build: "mlx" or "faster-whisper".
+
+    Raises RuntimeError for an explicit "mlx" when the CLI is not installed.
+    """
+    if preference == "mlx":
+        if not _find_mlx_whisper():
+            raise RuntimeError(
+                "mlx-whisper not available. "
+                "Switch to Low power mode (faster-whisper) or run ./install.sh on an Apple Silicon Mac."
+            )
+        return "mlx"
+    if preference == "faster-whisper":
+        return "faster-whisper"
+    # auto
+    if _is_apple_silicon() and _find_mlx_whisper():
+        return "mlx"
+    return "faster-whisper"
+
+
 def select_backend(preference: str = "auto", model: str | None = None) -> WhisperBackend:
     """Choose a backend based on preference and available hardware/installs.
 
     preference: "auto" | "mlx" | "faster-whisper"
     model: short name ("tiny", "medium") or full repo id; None = backend default.
     """
-    if preference == "mlx":
-        exe = _find_mlx_whisper()
-        if not exe:
-            raise RuntimeError(
-                "mlx-whisper not available. "
-                "Switch to Low power mode (faster-whisper) or run ./install.sh on an Apple Silicon Mac."
-            )
-        return MlxBackend(exe, model)
-
-    if preference == "faster-whisper":
-        return FasterWhisperBackend(model)
-
-    # auto
-    if _is_apple_silicon():
-        exe = _find_mlx_whisper()
-        if exe:
-            return MlxBackend(exe, model)
+    if pick_backend_name(preference) == "mlx":
+        return MlxBackend(_find_mlx_whisper(), model)
     return FasterWhisperBackend(model)
 
 
@@ -990,16 +1014,17 @@ def main() -> None:
     # Precedence: --model > WHISPER_MODEL env > kk-turbo for --language kk > large-v3.
     # Previously --model was applied ONLY to faster-whisper, so on Apple Silicon
     # (which always picks MlxBackend) it was silently ignored.
-    model, explicit = choose_model(args.language, args.model, os.environ.get("WHISPER_MODEL"))
+    backend_name = pick_backend_name(args.backend)
     try:
-        backend = select_backend(args.backend, model)
+        model, note = resolve_model(
+            args.language, args.model, os.environ.get("WHISPER_MODEL"), backend_name)
     except ModelFolderMissing as e:
-        if explicit:
-            print(f"Error: {e}", file=sys.stderr)
-            sys.exit(2)
-        print(f"Note: {e}", file=sys.stderr)
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(2)
+    if note:
+        print(f"Note: {note}", file=sys.stderr)
         print("  Falling back to large-v3 for this run.", file=sys.stderr)
-        backend = select_backend(args.backend, None)
+    backend = select_backend(args.backend, model)
     backend.initial_prompt = args.initial_prompt or None
     if args.compute_type and isinstance(backend, FasterWhisperBackend):
         backend.compute_type = args.compute_type
