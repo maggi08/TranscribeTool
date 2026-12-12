@@ -88,21 +88,113 @@ _MLX_ALIASES = {
     "large-v3": DEFAULT_MLX_MODEL,
 }
 
+# Kazakh model: local only (converted by tools/convert_kk_model.py in the TranscribeTool
+# repo), one folder per backend. `kk-turbo` is the short name for both.
+KK_ALIAS = "kk-turbo"
+KK_LANGUAGE_NAMES = ("kk", "kazakh")
+KK_MLX_DIR_NAME = "kazakh-whisper-large-v3-turbo-mlx"
+KK_CT2_DIR_NAME = "kazakh-whisper-large-v3-turbo-ct2"
+KK_CONVERT_HINT = ".venv/bin/python tools/convert_kk_model.py  (in the TranscribeTool repo)"
+# A converted folder counts as present only when all of these files exist and are not empty.
+KK_MLX_REQUIRED_FILES = ("config.json", "weights.safetensors")
+KK_CT2_REQUIRED_FILES = ("model.bin", "config.json", "tokenizer.json", "preprocessor_config.json")
+OPENAI_PREFIX = "openai/whisper-"
+MLX_COMMUNITY_PREFIX = "mlx-community/"
+
+
+class ModelFolderMissing(Exception):
+    """A local model folder that an alias points to does not exist."""
+
+
+def _models_dir() -> Path:
+    """Parent of the converted model folders (override: WHISPER_MODELS_DIR)."""
+    raw = os.environ.get("WHISPER_MODELS_DIR")
+    if raw:
+        return Path(raw).expanduser()
+    return Path.home() / ".cache" / "whisper" / "models"
+
+
+def kk_model_dir(backend_name: str) -> Path:
+    """Folder of the Kazakh model for a backend: "mlx" or "faster-whisper"."""
+    name = KK_MLX_DIR_NAME if backend_name == "mlx" else KK_CT2_DIR_NAME
+    return _models_dir() / name
+
+
+def _kk_folder(backend_name: str) -> str:
+    folder = kk_model_dir(backend_name)
+    if not folder.is_dir():
+        raise ModelFolderMissing(
+            f"Kazakh model folder not found: {folder}\n"
+            f"  Create it with: {KK_CONVERT_HINT}"
+        )
+    required = KK_MLX_REQUIRED_FILES if backend_name == "mlx" else KK_CT2_REQUIRED_FILES
+    absent = [
+        name for name in required
+        if not (folder / name).is_file() or (folder / name).stat().st_size == 0
+    ]
+    if absent:
+        raise ModelFolderMissing(
+            f"Kazakh model folder is incomplete: {folder} (missing or empty: {', '.join(absent)})\n"
+            f"  Re-create it with: {KK_CONVERT_HINT}"
+        )
+    return str(folder)
+
+
+def normalize_language(language: str | None) -> str | None:
+    """Trim the value; any spelling of Kazakh (KK, ' kk ', Kazakh) becomes the code `kk`.
+
+    Other languages only lose surrounding whitespace: mlx_whisper accepts both codes and
+    Title-case names (`Russian`), so their case is left as the user typed it.
+    """
+    value = (language or "").strip()
+    if value.lower() in KK_LANGUAGE_NAMES:
+        return "kk"
+    return value or None
+
+
+def choose_model(language: str | None, cli_model: str | None = None,
+                 env_model: str | None = None) -> tuple[str | None, bool]:
+    """The one rule for the model name: --model > WHISPER_MODEL > kk-turbo for kk > default.
+
+    Returns (name, explicit). name None = the backend default (large-v3).
+    explicit False only for the implicit kk-turbo, which may fall back to large-v3.
+    No argparse, no environment reads: callers pass the values in.
+    """
+    if cli_model:
+        return cli_model, True
+    if env_model:
+        return env_model, True
+    if normalize_language(language) == "kk":
+        return KK_ALIAS, False
+    return None, False
+
+
+def _is_local_path(name: str) -> bool:
+    return "/" in name and Path(name).expanduser().exists()
+
 
 def _resolve_mlx_model(name: str | None) -> str:
     if not name:
         return DEFAULT_MLX_MODEL
-    if "/" in name:            # full repo id — pass through
-        return name
+    if name == KK_ALIAS:
+        return _kk_folder("mlx")
+    if "/" in name:            # local folder or full repo id — pass through
+        return str(Path(name).expanduser()) if _is_local_path(name) else name
     return _MLX_ALIASES.get(name, name)
 
 
 def _resolve_fw_model(name: str | None) -> str:
     if not name:
         return DEFAULT_FW_MODEL
-    if "/" in name:            # someone passed an mlx repo id — take the tail
+    if name == KK_ALIAS:
+        return _kk_folder("faster-whisper")
+    if _is_local_path(name):   # a converted CT2 folder
+        return str(Path(name).expanduser())
+    if name.startswith(OPENAI_PREFIX):          # openai/whisper-small → small
+        return name[len(OPENAI_PREFIX):]
+    if name.startswith(MLX_COMMUNITY_PREFIX):   # an mlx repo id — take the tail
         return name.rsplit("/", 1)[-1].replace("whisper-", "").replace("-mlx", "")
-    return name
+    return name                # short name or another org/repo (faster-whisper downloads it)
 
 
 # ---------------------------------------------------------------------------
@@ -342,6 +434,11 @@ class WhisperBackend:
     # only the first ~30 s of each file or chunk.
     initial_prompt: str | None = None
 
+    @property
+    def model_label(self) -> str:
+        """The final model (repo id, short name or folder) this backend will load."""
+        return ""
+
     def transcribe_file(self, audio: Path, out_dir: Path, language: str | None,
                         srt: bool = False) -> Path:
         """Write `<stem>.txt` (and `<stem>.srt` when srt=True) into out_dir."""
@@ -354,6 +451,10 @@ class MlxBackend(WhisperBackend):
     def __init__(self, mlx_whisper_exe: str, model: str | None = None):
         self.exe = mlx_whisper_exe
         self.model = _resolve_mlx_model(model)
+
+    @property
+    def model_label(self) -> str:
+        return self.model
 
     @staticmethod
     def _buggy_output_path(audio: Path, out_dir: Path, ext: str = "txt") -> Path:
@@ -429,6 +530,10 @@ class FasterWhisperBackend(WhisperBackend):
         self.model_name = _resolve_fw_model(model_name)
         self.compute_type = compute_type
         self._model = None
+
+    @property
+    def model_label(self) -> str:
+        return self.model_name
 
     def _load(self):
         if self._model is None:
@@ -814,8 +919,11 @@ def main() -> None:
     )
     parser.add_argument(
         "--model", default=None,
-        help="Model for EITHER backend: short name (tiny, base, small, medium, large-v3) "
-             "or a full repo id. Default: large-v3. Env: WHISPER_MODEL.",
+        help="Model for EITHER backend: short name (tiny, base, small, medium, large-v3, "
+             "kk-turbo) or a full repo id / local folder. kk-turbo is the local Kazakh model "
+             "(create it with tools/convert_kk_model.py). Default: kk-turbo with --language kk "
+             "(large-v3 if the folder is missing), large-v3 otherwise. "
+             "Env: WHISPER_MODEL (explicit, like --model).",
     )
     parser.add_argument("--compute-type", default=None, help="faster-whisper compute type (int8, float16, ...).")
     parser.add_argument(
@@ -876,15 +984,27 @@ def main() -> None:
               f"kept {total_kept} (no transcript yet).")
         return
 
-    # Precedence: --model > WHISPER_MODEL env > backend default (large-v3).
+    # One normalised value for the model choice and for both engines.
+    args.language = normalize_language(args.language)
+
+    # Precedence: --model > WHISPER_MODEL env > kk-turbo for --language kk > large-v3.
     # Previously --model was applied ONLY to faster-whisper, so on Apple Silicon
     # (which always picks MlxBackend) it was silently ignored.
-    model = args.model or os.environ.get("WHISPER_MODEL") or None
-    backend = select_backend(args.backend, model)
+    model, explicit = choose_model(args.language, args.model, os.environ.get("WHISPER_MODEL"))
+    try:
+        backend = select_backend(args.backend, model)
+    except ModelFolderMissing as e:
+        if explicit:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(2)
+        print(f"Note: {e}", file=sys.stderr)
+        print("  Falling back to large-v3 for this run.", file=sys.stderr)
+        backend = select_backend(args.backend, None)
     backend.initial_prompt = args.initial_prompt or None
     if args.compute_type and isinstance(backend, FasterWhisperBackend):
         backend.compute_type = args.compute_type
     print(f"Using backend: {backend.name}")
+    print(f"Using model: {backend.model_label}")
     print(f"Resources: {_resource_line()}")
 
     _require_disk()  # fail fast, before loading anything

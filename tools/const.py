@@ -1,16 +1,20 @@
 """Constants of the developer tools in this folder."""
+import sys
 from pathlib import Path
 
 HF_REPO = "shyngys879/kazakh-whisper-large-v3-turbo"
 HF_ALLOW_PATTERNS = ["*.json", "model.safetensors", "*.txt"]
 
-DEFAULT_OUT_DIR = Path.home() / ".cache" / "whisper" / "models"
-MLX_DIR_NAME = "kazakh-whisper-large-v3-turbo-mlx"
-CT2_DIR_NAME = "kazakh-whisper-large-v3-turbo-ct2"
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # transcribe.py owns the models folder
+import transcribe  # noqa: E402
+
+DEFAULT_OUT_DIR = transcribe._models_dir()
+MLX_DIR_NAME = transcribe.KK_MLX_DIR_NAME
+CT2_DIR_NAME = transcribe.KK_CT2_DIR_NAME
 
 # What makes a converted folder "complete": all of these files exist and are not empty.
-MLX_REQUIRED_FILES = ("config.json", "weights.safetensors")
-CT2_REQUIRED_FILES = ("model.bin", "config.json", "tokenizer.json", "preprocessor_config.json")
+MLX_REQUIRED_FILES = transcribe.KK_MLX_REQUIRED_FILES
+CT2_REQUIRED_FILES = transcribe.KK_CT2_REQUIRED_FILES
 CT2_COPY_FILES = ("tokenizer.json", "preprocessor_config.json")
 CT2_QUANTIZATION = "float16"
 

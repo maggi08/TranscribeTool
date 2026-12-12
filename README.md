@@ -99,7 +99,30 @@ Add `--srt` to also write a timed transcript `<name>.srt` (the frames step lines
 against it). With `--srt`, a file that has a `.txt` but no `.srt` is transcribed again.
 
 Pick a smaller model when quality can suffer: `--model tiny|base|small|medium|large-v3`
-(default `large-v3`, or set `WHISPER_MODEL`). `tiny` is 71 MB against 2.9 GB.
+(or set `WHISPER_MODEL`); without either, the default is `large-v3`, or the Kazakh model
+with `--language kk` (below). `tiny` is 71 MB against 2.9 GB.
+
+**Kazakh.** With `--language kk` the script uses a Kazakh fine-tune of Whisper large-v3-turbo
+(`kk-turbo`). It lives only on disk, in `~/.cache/whisper/models/`: the folder
+`kazakh-whisper-large-v3-turbo-mlx` for mlx and `kazakh-whisper-large-v3-turbo-ct2` for
+faster-whisper. Create both once with `.venv/bin/python tools/convert_kk_model.py`. A folder
+counts only when its model files are all there; `WHISPER_MODELS_DIR` points the script (and the
+converter) to another parent folder.
+
+Model choice, first match wins:
+
+| `--model` | `WHISPER_MODEL` | `--language` | Model |
+|---|---|---|---|
+| set | — | any | the `--model` value |
+| — | set | any | the `WHISPER_MODEL` value |
+| — | — | `kk` | `kk-turbo` |
+| — | — | `ru`, `en`, none | `large-v3` |
+
+If `kk-turbo` was picked only by `--language kk` and its folder is missing or incomplete, the run
+falls back to `large-v3` and says so in the log. If you asked for it (`--model kk-turbo` or
+`WHISPER_MODEL=kk-turbo`) and the folder is missing or incomplete, the script stops with the path and the
+command above; it never downloads it. Without `--language` the model is not switched, so
+Kazakh speech goes to `large-v3`. The log line `Using model: …` shows what was loaded.
 
 #### Memory safety — read this if the Mac ever reboots on you
 
