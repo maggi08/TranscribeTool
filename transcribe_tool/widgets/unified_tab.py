@@ -6,7 +6,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QEvent, Qt, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QFileDialog, QFrame, QGroupBox, QHBoxLayout, QLabel,
@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import backend, config
+from ..engine import cli_model, effective_model, planned_backend
 from ..jobs.pipeline_runner import PipelineRunner
 from ..paths import script_path
 from ._constants import BROWSERS, LANGUAGES, MEDIA_EXTS
@@ -337,6 +338,7 @@ class UnifiedTab(QWidget):
         self.low_power = QCheckBox("Low power (faster-whisper, slower)")
         self.low_power.setChecked(cfg.get("whisper_backend") == "faster-whisper")
         self.low_power.toggled.connect(self._refresh_backend_label)
+        self.language_combo.currentIndexChanged.connect(self._refresh_backend_label)
         lang_row.addWidget(self.low_power)
         lang_row.addStretch(1)
         obox.addLayout(lang_row)
@@ -396,15 +398,29 @@ class UnifiedTab(QWidget):
             cb.setEnabled(not checked)
 
     def _refresh_backend_label(self) -> None:
+        cfg = config.load()
         if self.low_power.isChecked():
-            name = "faster-whisper"
+            pref = "faster-whisper"
         else:
-            cfg_pref = config.load().get("whisper_backend", "auto")
+            cfg_pref = cfg.get("whisper_backend", "auto")
             pref = cfg_pref if cfg_pref in ("mlx", "faster-whisper") else "auto"
-            name = backend.resolve_preference(pref)
+        name, backend_note = planned_backend(pref)
+        model, note = effective_model(
+            self.language_combo.currentData(), cfg.get("faster_whisper_model"), name)
         text = f"Backend: {backend.human_label(name)}"
+        if model:
+            text += f" · {model}"
+        notes = "; ".join(n for n in (backend_note, note) if n)
+        if notes:
+            text += f" ({notes})"
         self.backend_label.setText(text)
         self.backend_label_changed.emit(text)
+
+    def changeEvent(self, event) -> None:
+        # A model folder converted while the app is open shows up on return to the window.
+        if event.type() == QEvent.ActivationChange and self.isActiveWindow():
+            self._refresh_backend_label()
+        super().changeEvent(event)
 
     def _on_input_changed(self) -> None:
         analysis = analyze_input(self.input_text.toPlainText())
@@ -573,8 +589,9 @@ class UnifiedTab(QWidget):
                 if cfg_pref in ("mlx", "faster-whisper", "auto"):
                     t_args += ["--backend", cfg_pref]
             cfg = config.load()
-            if cfg.get("faster_whisper_model"):
-                t_args += ["--model", cfg["faster_whisper_model"]]
+            model = cli_model(cfg.get("faster_whisper_model"))
+            if model:
+                t_args += ["--model", model]
             if cfg.get("faster_whisper_compute_type"):
                 t_args += ["--compute-type", cfg["faster_whisper_compute_type"]]
             if frames:
