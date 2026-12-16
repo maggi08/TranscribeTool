@@ -3,6 +3,7 @@ with the files the mlx_whisper CLI used to write (rules of mlx_whisper/writers.p
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -87,9 +88,19 @@ def test_mlx_files_byte_identical_to_old_cli_plus_filter(tmp_path, monkeypatch):
     assert (out / "clip.txt").read_text(encoding="utf-8").splitlines()[1] == ""   # empty segment kept as a blank line
 
 
+def _long_word(seed: str, n: int = 599) -> str:
+    """n letters with no repeated chunk (a real model's 600-letter word would be a loop)."""
+    out, i = "", 0
+    while len(out) < n:
+        out += hashlib.sha256(f"{seed}{i}".encode()).hexdigest()
+        i += 1
+    return out[:n]
+
+
+X_WORD, Y_WORD = _long_word("x"), _long_word("y")
 LONG = {"language": "kk", "segments": [
     {"start": 0.0, "end": 2.0, "text": " one",
-     "words": [w(" " + "x" * 599, 0.0, 1.0), w(" " + "y" * 599, 1.0, 2.0)]},   # 1198 chars: line wraps at 1000
+     "words": [w(" " + X_WORD, 0.0, 1.0), w(" " + Y_WORD, 1.0, 2.0)]},   # 1198 chars: line wraps at 1000
     {"start": 2.0, "end": 3.0, "text": " ", "words": []},                      # empty segment between cues
     {"start": 3.0, "end": 4.0, "text": " two", "words": [w(" two", 3.0, 4.0)]},
 ]}
@@ -101,7 +112,7 @@ def test_srt_wrap_and_empty_segment_byte_identical_to_cli(tmp_path, monkeypatch)
     _run_mlx(out, monkeypatch, LONG)
     _ref_txt, ref_srt = _cli_files(tmp_path, LONG)
     assert (out / "clip.srt").read_bytes() == ref_srt.read_bytes()
-    assert "\n" + "y" * 599 in (out / "clip.srt").read_text(encoding="utf-8")
+    assert "\n" + Y_WORD in (out / "clip.srt").read_text(encoding="utf-8")
 
 
 def test_no_hallucination_in_all_three_files_mlx(tmp_path, monkeypatch):

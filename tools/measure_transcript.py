@@ -17,9 +17,12 @@ Two modes (run with the app venv; not bundled into the .app):
 
 Definitions:
   coverage  share of the VAD speech seconds that fall within +-0.5 s of at least one word
-  coverage, gaps and the word count are computed with loops collapsed (a word 4+ times in a row or
-            a phrase of 2-5 words 3+ times in a row keeps one occurrence), so a loop is not speech;
-            the longest run / phrase repeat are computed on the raw words and stay visible
+  coverage, gaps and the word count are computed with loops collapsed by the app's own rule,
+            transcribe.find_loops (see its docstring), so a loop is not speech; the words of the
+            whole file are one flat list, so a loop spread over several segments counts as a
+            loop here while the app, which trims inside a segment, keeps it: the metric is
+            stricter than the app on purpose; the longest run / phrase repeat are computed on
+            the raw words and stay visible
   outside   words lying entirely outside VAD speech (no overlap with speech widened by +-0.5 s):
             text on silence
   gap       a stretch with no word (after the +-0.5 s tolerance) that holds more than 3 s of VAD speech
@@ -52,7 +55,6 @@ import argparse
 import contextlib
 import gc
 import json
-import re
 import subprocess
 import sys
 import tempfile
@@ -78,8 +80,6 @@ MIN_REFILL_WINDOW_S = 1.0
 REFILL_BY_SPEECH = ("H", "I")  # these configs refill the VAD speech inside each gap, not the whole gap
 SQUASH_MAX_WORD_S = 0.02  # DTW gives a word the model invented (a repeat) a zero duration
 SQUASH_MIN_SERIES = 3     # one or two such words happen in real speech, three in a row do not
-LOOP_WORD_REPS = 4    # a word 4+ times in a row is a loop (stage 3 thresholds)
-LOOP_PHRASE_REPS = 3  # a phrase of 2-5 words 3+ times in a row is a loop
 SAMPLE_RATE = 16000
 FRAME_S = 0.01
 EDGE_S = 0.011  # tolerance on a window boundary (the joined file's frame rounding)
@@ -171,19 +171,12 @@ def find_gaps(speech: list[Span], words: list[dict], duration: float,
     return gaps
 
 
-_PUNCT = re.compile(r"[^\w]+", re.UNICODE)
-
-
-def normalize_word(text: str) -> str:
-    return _PUNCT.sub("", text).casefold()
-
-
 def longest_run(words: list[dict]) -> tuple[str, int, float]:
     """(word, length, start second) of the longest series of identical consecutive words."""
     best = ("", 0, 0.0)
     cur_word, cur_len, cur_start = "", 0, 0.0
     for w in words:
-        norm = normalize_word(w["w"])
+        norm = T._normalize_phrase(w["w"])
         if not norm:
             continue
         if norm == cur_word:
@@ -217,7 +210,7 @@ def longest_phrase_repeat(words: list[dict], min_len: int = 2,
     itself a shorter phrase repeated (period 1 included) is skipped, so a one-word run is not
     reported here; the smallest period wins. Needs at least two repetitions.
     """
-    toks = [(normalize_word(x["w"]), x["start"]) for x in words]
+    toks = [(T._normalize_phrase(x["w"]), x["start"]) for x in words]
     toks = [t for t in toks if t[0]]
     norm = [t[0] for t in toks]
     best = ("", 0, 0.0)
@@ -238,39 +231,19 @@ def longest_phrase_repeat(words: list[dict], min_len: int = 2,
 
 
 def collapse_loops(words: list[dict]) -> tuple[list[dict], list[tuple]]:
-    """Words with loops cut to one occurrence, and the loops found as (unit, reps, start, end).
+    """Words with loops cut as the app cuts them, and the loops found as (unit, reps, start, end).
 
-    A loop: one word 4+ times in a row, or a phrase of 2-5 words 3+ times in a row (case and
-    punctuation folded; the smallest period wins). Words that are only punctuation are dropped.
-    Lives here until stage 3 puts the shared filter rule in transcribe.py.
+    The rule is `transcribe.find_loops`, so the tool and the app cannot disagree on what a loop
+    is. The input is the flat word list of the whole file: a loop the model spread over several
+    segments is cut here, while the app trims inside one segment and leaves it (the metric is
+    stricter on purpose; see test_loop_spread_over_segments_leaves_gap_that_h_refills). Words
+    that are only punctuation are dropped here.
     """
-    ws = [w for w in words if normalize_word(w["w"])]
-    norm = [normalize_word(w["w"]) for w in ws]
-    out: list[dict] = []
-    loops: list[tuple] = []
-    i = 0
-    while i < len(norm):
-        hit = None
-        for p in range(1, 6):
-            unit = norm[i:i + p]
-            if len(unit) < p:
-                break
-            reps = 1
-            while norm[i + reps * p:i + (reps + 1) * p] == unit:
-                reps += 1
-            if reps >= (LOOP_WORD_REPS if p == 1 else LOOP_PHRASE_REPS):
-                hit = (p, reps)
-                break
-        if hit:
-            p, reps = hit
-            out.extend(ws[i:i + p])
-            loops.append((" ".join(norm[i:i + p]), reps, ws[i]["start"], ws[i + p * reps - 1]["end"]))
-            i += p * reps
-        else:
-            out.append(ws[i])
-            i += 1
+    ws = [w for w in words if T._normalize_phrase(w["w"])]
+    kept, found = T.find_loops([w["w"] for w in ws])
+    loops = [(unit, reps, ws[first]["start"], ws[last]["end"]) for unit, reps, first, last in found]
 
-    return out, loops
+    return [ws[i] for i in kept], loops
 
 
 def flat_words(segments: list[dict]) -> list[dict]:

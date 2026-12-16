@@ -340,6 +340,141 @@ def is_hallucination(text: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# Loop filter — a word or a phrase the model repeats until the window ends
+# ---------------------------------------------------------------------------
+
+LOOP_WORD_REPS = 4        # one word 4+ times in a row is a loop ("да да да" is speech)
+LOOP_PHRASE_REPS = 3      # a phrase of 2-5 words 3+ times in a row is a loop (twice is speech)
+LOOP_PHRASE_MAX_WORDS = 5
+LOOP_CHUNK_REPS = 4       # inside one word: a chunk of 2+ letters 4+ times in a row
+LOOP_CHUNK_MIN_LETTERS = 2
+LOOP_CHUNK_SHARE = 0.6    # the repeated stretch must be at least this share of the word
+# ... and the stretch is letters only and at least this long: shorter ones are real speech
+# ("хахахаха", "ха-ха-ха-ха-ха", "мамамамама") or numbers ("2020202020", "1000000000"); the
+# model's loop inside one word ("деріңіз" x25) runs to dozens of letters
+LOOP_CHUNK_MIN_STRETCH = 20
+
+_CHUNK_LOOP = re.compile(r"(.{%d,}?)\1{%d,}" % (LOOP_CHUNK_MIN_LETTERS, LOOP_CHUNK_REPS - 1))
+
+
+def _chunk_loop(norm: str) -> tuple[str, int] | None:
+    """(chunk, repetitions) when `norm` is mostly one chunk repeated, e.g. the model's
+    "өзіңіз" + "деріңіз" x25 + "ріңіз"; the head and the cut tail are not required to repeat.
+    The repeated stretch must be letters only and LOOP_CHUNK_MIN_STRETCH long."""
+    m = _CHUNK_LOOP.search(norm)
+    if not m or len(m.group(0)) < LOOP_CHUNK_SHARE * len(norm):
+        return None
+    if len(m.group(0)) < LOOP_CHUNK_MIN_STRETCH or not m.group(0).isalpha():
+        return None
+    return m.group(1), len(m.group(0)) // len(m.group(1))
+
+
+def _loop_fragment(toks: list[str], end: int, unit: list[str]) -> int:
+    """How many tokens from `end` on are the start of the repeated unit cut by the window
+    ("қ" after "қазақстан" x27): q-1 whole unit words and then the beginning of the next one.
+    Only when it reaches the end of the segment: a window cuts the unit at the segment's end,
+    so "вот вот вот вот в доме" loses nothing after the series."""
+    q = len(toks) - end
+    if not 1 <= q <= len(unit):
+        return 0
+    part = toks[end:]
+    if part[:-1] == unit[:q - 1] and unit[q - 1].startswith(part[-1]):
+        return q
+    return 0
+
+
+def find_loops(words: list[str]) -> tuple[list[int], list[tuple[str, int, int, int]]]:
+    """The one loop rule for both engines and tools/measure_transcript.py.
+
+    `words`: the word strings of one stretch of speech, compared by `_normalize_phrase`
+    (case, punctuation and "ё" folded away; a word that is only punctuation is transparent).
+    Returns (indices of the words to keep, loops found as (unit, repetitions, first index,
+    last index of the series)). The rules:
+      - one word 4+ times in a row, or a phrase of 2-5 words 3+ times (the smallest period
+        wins) -> one occurrence stays;
+      - the beginning of the repeated unit right after the series is dropped with it, only
+        when it runs to the end of the words (nothing follows it);
+      - a word that is mostly one chunk of 2+ letters repeated 4+ times is dropped, when
+        the repeated stretch is letters only and 20+ letters long.
+    """
+    norm = [_normalize_phrase(w) for w in words]
+    pos = [i for i, n in enumerate(norm) if n]
+    toks = [norm[i] for i in pos]
+    drop: set[int] = set()
+    loops: list[tuple[str, int, int, int]] = []
+
+    def drop_range(first: int, last: int) -> None:
+        drop.update(range(first, last + 1))  # punctuation-only words in between go too
+
+    k = 0
+    while k < len(toks):
+        chunk = _chunk_loop(toks[k])
+        if chunk:
+            drop_range(pos[k], pos[k])
+            loops.append((chunk[0], chunk[1], pos[k], pos[k]))
+            k += 1
+            continue
+        hit = None
+        for p in range(1, LOOP_PHRASE_MAX_WORDS + 1):
+            unit = toks[k:k + p]
+            if len(unit) < p:
+                break
+            reps = 1
+            while toks[k + reps * p:k + (reps + 1) * p] == unit:
+                reps += 1
+            if reps >= (LOOP_WORD_REPS if p == 1 else LOOP_PHRASE_REPS):
+                hit = (p, reps, unit)
+                break
+        if not hit:
+            k += 1
+            continue
+        p, reps, unit = hit
+        end = k + p * reps
+        frag = _loop_fragment(toks, end, unit)
+        drop_range(pos[k + p], pos[end + frag - 1])
+        loops.append((" ".join(unit), reps, pos[k], pos[end - 1]))
+        k = end + frag
+    return [i for i in range(len(words)) if i not in drop], loops
+
+
+def _log_line(line: str) -> None:
+    """print(line) that survives a console without the letters of the line (cp1251 and Kazakh
+    letters): the unencodable ones become \\u escapes. sys.stdout may be a GUI writer without
+    .encoding; then the line goes out as it is."""
+    try:
+        print(line)
+    except UnicodeEncodeError:
+        enc = getattr(sys.stdout, "encoding", None) or "ascii"
+        print(line.encode(enc, "backslashreplace").decode(enc))
+
+
+def _trim_segment(seg, stem: str):
+    """One segment (start, end, text, words) without its loops: the same tuple when there is
+    none (bytes untouched), None when nothing is left. A trimmed segment ends where its last
+    remaining word ends; its text is rebuilt from the remaining words. A segment without
+    words is judged by the words of its text and keeps its marks."""
+    start, end, text, seg_words = seg
+    seg_words = list(seg_words or ())
+    texts = [str(w[0] or "") for w in seg_words] if seg_words else text.split()
+    kept, loops = find_loops(texts)
+    if not loops:
+        return seg
+    for unit, reps, first, last in loops:
+        at = seg_words[first][1] if seg_words else start
+        # first == last: a chunk repeated inside one word; a series always spans 2+ words
+        what = f'word made of "{unit}" x{reps}' if first == last else f'"{unit}" x{reps}'
+        _log_line(f"  Loop trimmed ({stem}): {what} from {float(at):.1f}s")
+    if not kept:
+        return None
+    if seg_words:
+        new_words = [seg_words[i] for i in kept]
+        lead = text[:len(text) - len(text.lstrip())]
+        return (start, float(new_words[-1][2]), lead + "".join(texts[i] for i in kept).lstrip(),
+                new_words)
+    return (start, end, " ".join(texts[i] for i in kept), [])
+
+
+# ---------------------------------------------------------------------------
 # Word timings — <name>.words.json
 # ---------------------------------------------------------------------------
 
@@ -422,12 +557,16 @@ def _write_transcript_files(out_dir: Path, stem: str, segments, language: str | 
     """Write <stem>.txt, <stem>.srt (when `srt`) and <stem>.words.json from ONE list of
     segments (start, end, text, [(word, start, end, prob), ...]); both engines come here.
 
-    A hallucinated segment (is_hallucination) is absent from all three files.
+    A hallucinated segment (is_hallucination) is absent from all three files, judged before
+    and after the trim (a trimmed "Спасибо за просмотр" x3 becomes one); a segment with a
+    loop (find_loops) is trimmed inside itself before any file is written.
     `mlx_cli_rules` keeps the files byte-identical to what the mlx_whisper CLI wrote
     before: an empty segment is an empty line in .txt, and .srt cues are timed by words.
     """
     segments = list(segments)
-    kept = [seg for seg in segments if not is_hallucination(seg[2])]
+    kept = [t for t in (_trim_segment(seg, stem) for seg in segments
+                        if not is_hallucination(seg[2]))
+            if t is not None and not is_hallucination(t[2])]
     txt_path = out_dir / (stem + ".txt")
     with txt_path.open("w", encoding="utf-8") as f:
         for _start, _end, text, _words in kept:
