@@ -124,6 +124,33 @@ falls back to `large-v3` and says so in the log. If you asked for it (`--model k
 command above; it never downloads it. Without `--language` the model is not switched, so
 Kazakh speech goes to `large-v3`. The log line `Using model: …` shows what was loaded.
 
+#### How the sound is decoded
+
+Whisper reads a recording in 30-second windows and, after a stretch it cannot make out, may skip
+ahead; on a news recording with music and several voices that left up to half of the speech without
+a single word. So each file is decoded in two steps, the same on both engines:
+
+1. **First pass** over the whole file (as before).
+2. **Gap refill.** The speech (Silero VAD from faster-whisper) is compared with the words. Where a
+   stretch of more than 3 s of speech has no words, only that speech is decoded again, in windows of
+   up to 20 s, in the language the first pass detected and with the same `--initial-prompt` (faster-whisper
+   passes it to every window as `hotwords`; mlx_whisper 0.4.3 has no `hotwords`, so the vocabulary
+   reaches only the first window of the joined file of a call). At most
+   two rounds; a round that adds no words is the last. Words the model invents there get a zero
+   duration, so a segment is cut from the first run of three such words.
+
+Along the way a word repeated 4+ times, or a phrase of 2-5 words repeated 3+ times, is cut down to
+one occurrence (the model's loops), and a loop is never counted as speech, so the gap under it is
+refilled. Each cut is logged as `Loop trimmed`. mlx_whisper 0.4.3 mishandles several separate
+windows (it starts every window after the first in the wrong place), so for mlx the windows are cut
+into one temporary wav, decoded in a separate `mlx_whisper` call (under the same lock and disk check)
+and the times are mapped back.
+
+On the 2-minute news sample this took speech coverage from 55 % (mlx) and 66 % (faster-whisper) to
+98 %; the run is about 1.9-2× slower, only for files that have gaps. A file without gaps costs a
+decode and a VAD pass. If the second pass cannot run (no `onnxruntime`, low disk, a failed
+`mlx_whisper` call), one line says so and the first pass is saved as it is.
+
 #### Memory safety — read this if the Mac ever reboots on you
 
 `large-v3` holds **~2.9 GB** of unified memory. On an 8 GB Mac that survives on its own,
@@ -212,6 +239,7 @@ transcribe-tool/
 ├── parse.sh / parse.py     # channel → links.txt (yt-dlp extract_flat)
 ├── download.sh / .py       # links → media files (yt-dlp, audio-only supported)
 ├── transcribe.sh / .py     # media → .txt transcripts (mlx / faster-whisper), --srt for timed
+├── tools/                  # developer scripts: Kazakh model conversion, tools/measure_transcript.py (speech coverage)
 ├── frames.sh / frames.py   # video → key frames + OCR → <name>.frames.md timeline
 ├── pipeline.sh             # parse + download + transcribe in sequence
 ├── packaging/              # PyInstaller spec, ffmpeg fetch, DMG builder

@@ -448,18 +448,19 @@ def _log_line(line: str) -> None:
         print(line.encode(enc, "backslashreplace").decode(enc))
 
 
-def _trim_segment(seg, stem: str):
+def _trim_segment(seg, stem: str, quiet: bool = False):
     """One segment (start, end, text, words) without its loops: the same tuple when there is
     none (bytes untouched), None when nothing is left. A trimmed segment ends where its last
     remaining word ends; its text is rebuilt from the remaining words. A segment without
-    words is judged by the words of its text and keeps its marks."""
+    words is judged by the words of its text and keeps its marks. `quiet`: no "Loop trimmed"
+    lines (a look at what will be written, not the writing)."""
     start, end, text, seg_words = seg
     seg_words = list(seg_words or ())
     texts = [str(w[0] or "") for w in seg_words] if seg_words else text.split()
     kept, loops = find_loops(texts)
     if not loops:
         return seg
-    for unit, reps, first, last in loops:
+    for unit, reps, first, last in (() if quiet else loops):
         at = seg_words[first][1] if seg_words else start
         # first == last: a chunk repeated inside one word; a series always spans 2+ words
         what = f'word made of "{unit}" x{reps}' if first == last else f'"{unit}" x{reps}'
@@ -472,6 +473,499 @@ def _trim_segment(seg, stem: str):
         return (start, float(new_words[-1][2]), lead + "".join(texts[i] for i in kept).lstrip(),
                 new_words)
     return (start, end, " ".join(texts[i] for i in kept), [])
+
+
+def _shippable(segments, stem: str, quiet: bool = False) -> list:
+    """The segments as they are written: no hallucination, loops trimmed, and no segment that
+    the trim turned into a hallucination. The one rule of the written files, of the neighbours a
+    second-pass segment is clamped against and of a round's result."""
+    trim = (lambda seg: _trim_segment(seg, stem, quiet=True)) if quiet else (lambda seg: _trim_segment(seg, stem))
+    kept = [trim(s) for s in segments if not is_hallucination(s[2])]
+
+    return [t for t in kept if t is not None and not is_hallucination(t[2])]
+
+
+# ---------------------------------------------------------------------------
+# Second pass — the speech the first pass left without words
+# ---------------------------------------------------------------------------
+# A Whisper window that starts inside a gap is decoded fine; the gaps come from the model
+# skipping ahead (up to half of a news recording was lost). So after the first pass the speech
+# found by VAD inside every gap longer than MIN_GAP_S is decoded again, in windows of at most
+# MAX_WINDOW_S, at most SECOND_PASS_ROUNDS times. Chosen by tools/measure_transcript.py
+# (configuration I); one function for both engines, the engines only decode the windows.
+
+SAMPLE_RATE = 16000
+TOLERANCE_S = 0.5          # a word covers the speech within this distance
+MIN_GAP_S = 3.0            # a stretch without words that holds more speech than this is a gap
+MAX_WINDOW_S = 20.0
+MIN_REFILL_WINDOW_S = 1.0  # a window shorter than this is not decoded again
+SECOND_PASS_ROUNDS = 2     # a round that adds no words is the last one
+FRAME_S = 0.01
+EDGE_S = 0.011             # tolerance on a window edge (the joined file's frame rounding)
+# DTW gives a word the model invented (a repeat) a zero duration; one or two such words happen
+# in real speech, three in a row do not
+SQUASH_MAX_WORD_S = 0.02
+SQUASH_MIN_SERIES = 3
+
+Span = tuple[float, float]
+Mark = tuple[float, float, float]  # (start in the joined file, end in the joined file, start in the original)
+
+
+def merge_spans(spans: list[Span]) -> list[Span]:
+    out: list[Span] = []
+    for start, end in sorted(spans):
+        if end < start:
+            continue
+        if out and start <= out[-1][1]:
+            out[-1] = (out[-1][0], max(out[-1][1], end))
+        else:
+            out.append((start, end))
+
+    return out
+
+
+def subtract_spans(base: list[Span], cut: list[Span]) -> list[Span]:
+    """`base` minus `cut`; both are merged first."""
+    result: list[Span] = []
+    cut = merge_spans(cut)
+    for start, end in merge_spans(base):
+        cursor = start
+        for c_start, c_end in cut:
+            if c_end <= cursor:
+                continue
+            if c_start >= end:
+                break
+            if c_start > cursor:
+                result.append((cursor, c_start))
+            cursor = max(cursor, c_end)
+        if cursor < end:
+            result.append((cursor, end))
+
+    return result
+
+
+def span_total(spans: list[Span]) -> float:
+    return sum(end - start for start, end in spans)
+
+
+def word_spans(words: list[dict], tolerance: float = TOLERANCE_S) -> list[Span]:
+    """`words`: dicts with "start" and "end" in seconds."""
+    return merge_spans([(max(0.0, w["start"] - tolerance), w["end"] + tolerance) for w in words])
+
+
+def find_gaps(speech: list[Span], words: list[dict], duration: float,
+              min_gap: float = MIN_GAP_S, tolerance: float = TOLERANCE_S) -> list[Span]:
+    """Stretches without words that hold more than `min_gap` s of speech.
+
+    Reported from the end of the last word before the stretch to the start of the next word
+    (the file edges stay as they are), i.e. the span the transcript is silent about.
+    """
+    speech = merge_spans(speech)
+    covered = word_spans(words, tolerance)
+    total = max(duration, speech[-1][1] if speech else 0.0)
+    empty = subtract_spans([(0.0, total)], covered)
+    gaps: list[Span] = []
+    for window in empty:
+        inside = [(max(s, window[0]), min(e, window[1])) for s, e in speech
+                  if min(e, window[1]) > max(s, window[0])]
+        if inside and span_total(inside) > min_gap:
+            start = 0.0 if window[0] <= 0 else window[0] - tolerance
+            end = total if window[1] >= total else window[1] + tolerance
+            gaps.append((round(start, 2), round(end, 2)))
+
+    return gaps
+
+
+def collapse_loops(words: list[dict]) -> tuple[list[dict], list[tuple]]:
+    """Words ({"w", "start", "end"}) with loops cut by `find_loops`, and the loops found as
+    (unit, repetitions, start, end). The words of the whole file are one flat list, so a loop
+    spread over several segments is cut here, while `_trim_segment` trims inside one segment and
+    leaves it. Words that are only punctuation are dropped."""
+    ws = [w for w in words if _normalize_phrase(w["w"])]
+    kept, found = find_loops([w["w"] for w in ws])
+    loops = [(unit, reps, ws[first]["start"], ws[last]["end"]) for unit, reps, first, last in found]
+
+    return [ws[i] for i in kept], loops
+
+
+def effective_words(segments) -> list[dict]:
+    """Words of `segments` (start, end, text, words) as they count for the gaps: no hallucinated
+    segment, no word without times, loops collapsed (`collapse_loops`), in time order."""
+    words = []
+    for _start, _end, text, seg_words in segments:
+        if is_hallucination(text):
+            continue
+        for word, w_start, w_end, _prob in seg_words or ():
+            if w_start is not None and w_end is not None and str(word or "").strip():
+                words.append({"w": str(word).strip(), "start": float(w_start), "end": float(w_end)})
+    words.sort(key=lambda w: w["start"])
+
+    return collapse_loops(words)[0]
+
+
+def load_audio(path: Path):
+    """The whole file as mono float32 at 16 kHz (faster-whisper's decoder)."""
+    from faster_whisper.audio import decode_audio
+    return decode_audio(str(path), sampling_rate=SAMPLE_RATE)
+
+
+def vad_speech(audio) -> list[Span]:
+    """Speech spans in seconds by the Silero VAD that ships with faster-whisper."""
+    from faster_whisper.vad import get_speech_timestamps
+    return [(s["start"] / SAMPLE_RATE, s["end"] / SAMPLE_RATE) for s in get_speech_timestamps(audio)]
+
+
+def vad_windows(speech: list[Span], max_len: float = MAX_WINDOW_S) -> list[Span]:
+    """Speech spans glued into windows of at most `max_len` s, cut at the longest pause.
+
+    A single span longer than `max_len` has no pause to cut at: it is cut every `max_len` s.
+    """
+    spans = merge_spans(speech)
+    if not spans:
+        return []
+    if spans[-1][1] - spans[0][0] <= max_len:
+        return [(spans[0][0], spans[-1][1])]
+    if len(spans) == 1:
+        start, end = spans[0]
+        out: list[Span] = []
+        while start < end:
+            out.append((start, min(start + max_len, end)))
+            start += max_len
+
+        return out
+    pauses = [spans[i + 1][0] - spans[i][1] for i in range(len(spans) - 1)]
+    cut = pauses.index(max(pauses)) + 1
+
+    return vad_windows(spans[:cut], max_len) + vad_windows(spans[cut:], max_len)
+
+
+def refill_windows(speech: list[Span], gaps: list[Span]) -> list[Span]:
+    """The VAD speech inside each gap, cut to windows of MAX_WINDOW_S; windows under 1 s dropped."""
+    out: list[Span] = []
+    for g_start, g_end in gaps:
+        inside = [(max(a, g_start), min(b, g_end)) for a, b in merge_spans(speech)
+                  if min(b, g_end) > max(a, g_start)]
+        out += [w for w in vad_windows(inside) if w[1] - w[0] >= MIN_REFILL_WINDOW_S]
+
+    return out
+
+
+def clip_arg(windows: list[Span]) -> list[float]:
+    """faster-whisper `clip_timestamps`: start, end, start, end ... in seconds."""
+    return [round(x, 3) for w in windows for x in w]
+
+
+# mlx_whisper 0.4.3 never moves `seek` to the start of the next clip (mlx_whisper/transcribe.py
+# lines 285-286), so with several non-adjacent --clip-timestamps every window after the first
+# starts in the wrong place. Workaround: cut the windows out, join them back to back into one
+# wav, pass the cumulative boundaries (adjacent windows make the bug harmless) and map the times
+# back. Drop plan_cut / map_back when upstream resets seek per clip. faster-whisper is not affected.
+
+def plan_cut(windows: list[Span]) -> tuple[list[Mark], list[tuple[int, int]]]:
+    """Joined-file layout of `windows` cut out back to back, on the 0.01 s frame grid.
+
+    Returns the marks (joined start, joined end, original start) and the sample slices of the
+    original audio. Each window starts exactly where the previous one ends.
+    """
+    step = int(SAMPLE_RATE * FRAME_S)
+    marks: list[Mark] = []
+    slices: list[tuple[int, int]] = []
+    pos = 0
+    for start, end in windows:
+        a = int(start * SAMPLE_RATE)
+        b = a + max(0, int(end * SAMPLE_RATE) - a) // step * step
+        marks.append((pos / SAMPLE_RATE, (pos + b - a) / SAMPLE_RATE, a / SAMPLE_RATE))
+        slices.append((a, b))
+        pos += b - a
+
+    return marks, slices
+
+
+def cut_clips_arg(marks: list[Mark]) -> str:
+    """--clip-timestamps of the joined file: cumulative boundaries, windows adjacent."""
+    return ",".join(f"{x:.2f}" for m in marks for x in m[:2])
+
+
+def write_wav(path: Path, samples) -> None:
+    """Mono 16 kHz 16-bit wav of float samples in -1..1."""
+    import numpy as np
+    import wave
+    pcm = (np.clip(samples, -1, 1) * 32767).astype("<i2")
+    with wave.open(str(path), "wb") as h:
+        h.setnchannels(1)
+        h.setsampwidth(2)
+        h.setframerate(SAMPLE_RATE)
+        h.writeframes(pcm.tobytes())
+
+
+def _mark_for(t: float, marks: list[Mark]) -> Mark:
+    owner = marks[0]
+    for m in marks:
+        if m[0] - EDGE_S <= t:
+            owner = m
+
+    return owner
+
+
+def map_back(segments, marks: list[Mark]) -> list:
+    """Segment and word times of the joined file mapped back to the original audio.
+
+    Each segment and word goes to the window it starts in; times are clamped into that window
+    (a start a hair before it, which the joined file's 0.011 s tolerance allows, goes to the
+    window start; an end that crosses the window end goes to the window end).
+    """
+    def shift(t: float, m: Mark) -> float:
+        return min(max(t - m[0] + m[2], m[2]), m[2] + m[1] - m[0])
+
+    out = []
+    for start, end, text, seg_words in segments:
+        m = _mark_for(start, marks)
+        words = []
+        for word, w_start, w_end, prob in seg_words or ():
+            if w_start is None or w_end is None:
+                words.append((word, w_start, w_end, prob))
+                continue
+            wm = _mark_for(w_start, marks)
+            words.append((word, round(shift(w_start, wm), 3), round(shift(w_end, wm), 3), prob))
+        out.append((round(shift(start, m), 3), round(shift(end, m), 3), text, words))
+
+    return out
+
+
+def squash_flat_words(segments) -> list:
+    """In each segment cut the words from the first series of flat words to its end.
+
+    A series is SQUASH_MIN_SERIES+ words in a row of SQUASH_MAX_WORD_S or less. The text is
+    rebuilt from the kept words, the end is the end of the last kept word, a segment left empty
+    is removed; a segment without such a series is the same tuple.
+    """
+    def flat(w) -> bool:
+        return w[1] is not None and w[2] is not None and round(w[2] - w[1], 3) <= SQUASH_MAX_WORD_S
+
+    out = []
+    for seg in segments:
+        start, _end, text, seg_words = seg
+        words = list(seg_words or ())
+        keep = len(words)
+        for i in range(len(words) - SQUASH_MIN_SERIES + 1):
+            if all(flat(w) for w in words[i:i + SQUASH_MIN_SERIES]):
+                keep = i
+                break
+        if keep == len(words):
+            out.append(seg)
+        elif keep:
+            kept = words[:keep]
+            lead = text[:len(text) - len(text.lstrip())]
+            out.append((start, float(kept[-1][2]),
+                        lead + "".join(str(w[0] or "") for w in kept).lstrip(), kept))
+
+    return out
+
+
+def _fit_segment(seg, low: float, high: float):
+    """`seg` with its marks (and its words') clamped into [low, high]; None when the segment is
+    left with no length (a start on the right edge). A zero-length word inside a segment that
+    has length stays."""
+    if high <= low:
+        return None
+    start, end, text, seg_words = seg
+
+    def clamp(t):
+        return t if t is None else round(min(max(float(t), low), high), 3)
+
+    if clamp(end) - clamp(start) <= 0:
+        return None
+    words = [(word, clamp(w_start), clamp(w_end), prob) for word, w_start, w_end, prob in seg_words or ()]
+
+    return clamp(start), clamp(end), text, words
+
+
+def _timed_words(words) -> list:
+    return [w for w in words if w[1] is not None and w[2] is not None]
+
+
+def _occupied(seg) -> list[Span]:
+    """What the first-pass segment holds in time: its timed words, or its marks when it has none
+    (or when every word has no length: the cue is then all it holds)."""
+    words = _timed_words(seg[3] or ())
+    if not any(float(w[2]) > float(w[1]) for w in words):
+        return [(float(seg[0]), float(seg[1]))]
+
+    return [(float(w[1]), float(w[2])) for w in words]
+
+
+def _part(words, text: str, start=None, end=None):
+    """A segment made of `words`: the text from them, the marks from the first and last timed word
+    (or `start`/`end` when given)."""
+    timed = _timed_words(words)
+    lead = text[:len(text) - len(text.lstrip())]
+
+    return (float(timed[0][1]) if start is None else start,
+            float(timed[-1][2]) if end is None else end,
+            lead + "".join(str(w[0] or "") for w in words).lstrip(), list(words))
+
+
+def _span(words) -> float:
+    """Seconds from the first timed word to the end of the last (0 without timed words)."""
+    timed = _timed_words(words)
+
+    return float(timed[-1][2]) - float(timed[0][1]) if timed else 0.0
+
+
+def _make_room(seg, a: float, b: float) -> list:
+    """`seg` of the first pass made ready for a segment added into the window (a, b): a segment
+    with words before and after the window splits in two by words; a mark that reaches into the
+    window past the last word before it (the first word after it) is pulled to that word. A
+    segment without words, or one that does not touch the window, is returned as it is."""
+    start, end, text, seg_words = seg
+    words = list(seg_words or ())
+    timed = [i for i, w in enumerate(words) if w[1] is not None and w[2] is not None]
+    if not timed:
+        return [seg]
+    cut = next((i for i in timed if float(words[i][1]) > a + EDGE_S), None)
+    before = [i for i in timed if cut is None or i < cut]
+    if before and cut is not None:
+        left, right = words[:cut], words[cut:]
+        flat_left, flat_right = _span(left) <= 0, _span(right) <= 0
+        if flat_left and flat_right:
+            return [seg]
+        if flat_left:  # a part of no length is not a cue: its words ride with the part that has one
+            return [_part(words, text, start=float(_timed_words(right)[0][1]))]
+        if flat_right:
+            return [_part(words, text, end=float(_timed_words(left)[-1][2]))]
+        return [_part(left, text), _part(right, text)]
+    if before:
+        last = float(words[before[-1]][2])
+        if end > a and end > last > start:
+            return [(start, last, text, words)]
+    elif start < b and start < float(words[cut][1]) < end:
+        return [(float(words[cut][1]), end, text, words)]
+
+    return [seg]
+
+
+def merge_second_pass(first, second, windows: list[Span], duration: float | None = None,
+                      stem: str | None = None) -> list:
+    """Segments of the second pass that start inside a window join the first pass by time.
+
+    A start on the window edge counts (EDGE_S): map_back clamps a segment to its window, so a
+    start at the window end is a real second-pass segment, not a first-pass one. An added
+    segment is clamped into its window, and between the end of the word written before it and
+    the start of the word written after it (and into the file's duration), so the cues of the
+    .srt and the words of the .words.json do not overlap their neighbours; a segment left
+    with no length is dropped. The gap is judged by words, so a first-pass segment that has words
+    on both sides of an added one is split in two by words (nothing lost, text and marks from
+    the words of each part) and a mark reaching into the window past its word is pulled back
+    to the word. A first pass that gets nothing added is returned untouched. A segment with a loop
+    that is split or pulled here is written as its parts, which the writing no longer sees as a
+    loop, so its "Loop trimmed" lines are printed here (`stem`; None: none); one that is kept as
+    it is is trimmed, and logged, by the writing.
+    """
+    shown_of = {}  # id of a first-pass segment -> the same as it is written (absent: not written)
+    for seg in first:
+        shipped = _shippable([seg], "", quiet=True)
+        if shipped:
+            shown_of[id(seg)] = shipped[0]
+    occupied = [span for shown in shown_of.values() for span in _occupied(shown)]
+    extra = []
+    hit = []
+    for seg in second:
+        # the window it starts in; a start on the edge of two adjacent windows is the later one's
+        window = (next(((a, b) for a, b in windows if a - EDGE_S <= seg[0] < b), None)
+                  or next(((a, b) for a, b in windows if seg[0] <= b + EDGE_S and seg[0] >= a - EDGE_S), None))
+        if window is None:
+            continue
+        a, b = window
+        low = max([a] + [e for s, e in occupied if s <= a + EDGE_S])
+        high = min([b if duration is None else min(b, duration)]
+                   + [s for s, _e in occupied if s > a + EDGE_S])
+        fitted = _fit_segment(seg, low, high)
+        if fitted is not None:
+            extra.append(fitted)
+            if window not in hit:
+                hit.append(window)
+    if not extra:
+        return list(first)
+    kept = []
+    for seg in first:
+        shown = shown_of.get(id(seg))
+        parts = [shown] if shown is not None else []
+        for a, b in hit:
+            parts = [q for p in parts for q in _make_room(p, a, b)]
+        if shown is None or parts == [shown]:
+            kept.append(seg)
+        else:
+            if stem is not None and shown is not seg:
+                _trim_segment(seg, stem)
+            kept.extend(parts)
+
+    return sorted(kept + extra, key=lambda s: (s[0], s[1]))
+
+
+def _round_filter(segments, stem: str) -> list:
+    """The result of a second-pass round before it is merged: from the first series of flat
+    words on, a segment is cut off; hallucinations and loops go as in the written files."""
+    return _shippable(squash_flat_words(segments), stem)
+
+
+class _SecondPassSkipped(Exception):
+    """The second pass cannot start (the reason is the message); the first pass is kept."""
+
+
+def _second_pass_reason(exc: BaseException) -> str:
+    if isinstance(exc, ImportError):
+        reason = f"speech detection needs faster-whisper and onnxruntime: {exc}"
+    elif isinstance(exc, subprocess.CalledProcessError):
+        reason = f"mlx_whisper exited with code {exc.returncode}"
+    elif isinstance(exc, SystemExit):
+        reason = "no global lock or no disk space for another model load"
+    elif isinstance(exc, _SecondPassSkipped):
+        reason = str(exc)
+    else:
+        reason = f"{type(exc).__name__}: {exc}"
+
+    return " ".join(reason.split())[:200]
+
+
+def second_pass(segments, audio: Path, decode_windows, stem: str) -> list:
+    """First-pass `segments` (start, end, text, words) plus the speech the first pass skipped.
+
+    One function for both engines. `decode_windows(windows, samples)` is the engine: it decodes
+    the windows (original-audio seconds; `samples` is the whole file at 16 kHz) and returns
+    segments in the same format with times of the original audio. The file is decoded and VAD
+    run once; without a gap nothing is decoded again. Gaps are looked for in the words that
+    count (no hallucination, loops collapsed), so a loop is not mistaken for speech. A round
+    result is cut and filtered before it is merged and before the "added words" check.
+
+    A failure (no faster-whisper or onnxruntime, a decode error, mlx_whisper failing, a low disk,
+    the lock timing out) costs only the second pass: one line is printed and the segments so far
+    are returned. A cancel from the GUI (BaseException) and Ctrl-C go through.
+    """
+    current = list(segments)
+    try:
+        free = _disk_free_gb()
+        if free < MIN_DISK_GB:
+            raise _SecondPassSkipped(f"only {free:.1f} GB free on disk")
+        samples = load_audio(audio)
+        duration = len(samples) / SAMPLE_RATE
+        speech = vad_speech(samples)
+        for number in range(1, SECOND_PASS_ROUNDS + 1):
+            seen = effective_words(current)
+            gaps = find_gaps(speech, seen, duration)
+            windows = refill_windows(speech, gaps)
+            if not windows:
+                break
+            print(f"  Second pass, round {number}: {len(gaps)} gap(s) over {MIN_GAP_S:g} s, "
+                  f"{span_total(windows):.0f} s of speech to decode again")
+            found = _round_filter(decode_windows(windows, samples), stem)
+            current = merge_second_pass(current, found, windows, duration, stem)
+            if len(effective_words(current)) <= len(seen):
+                break  # the round added no words: another one would ask the same
+    except (Exception, SystemExit) as exc:  # not BaseException: the GUI's cancel must go through
+        print(f"  Second pass stopped ({_second_pass_reason(exc)}); "
+              "the transcript keeps the first pass and what was added before.")
+
+    return current
 
 
 # ---------------------------------------------------------------------------
@@ -563,10 +1057,7 @@ def _write_transcript_files(out_dir: Path, stem: str, segments, language: str | 
     `mlx_cli_rules` keeps the files byte-identical to what the mlx_whisper CLI wrote
     before: an empty segment is an empty line in .txt, and .srt cues are timed by words.
     """
-    segments = list(segments)
-    kept = [t for t in (_trim_segment(seg, stem) for seg in segments
-                        if not is_hallucination(seg[2]))
-            if t is not None and not is_hallucination(t[2])]
+    kept = _shippable(segments, stem)
     txt_path = out_dir / (stem + ".txt")
     with txt_path.open("w", encoding="utf-8") as f:
         for _start, _end, text, _words in kept:
@@ -667,16 +1158,11 @@ class MlxBackend(WhisperBackend):
         """
         return (out_dir / audio.stem).with_suffix("." + ext)
 
-    def transcribe_file(self, audio: Path, out_dir: Path, language: str | None,
-                        srt: bool = False) -> Path:
-        # The CLI writes only its .json (segments + word timings) into a private temp dir;
-        # .txt, .srt and .words.json are then built from those segments by the same
-        # function faster-whisper uses. The CLI's own .txt/.srt are never produced, and a
-        # user's `<name>.vtt` next to the media is never hit.
-        work_dir = Path(tempfile.mkdtemp(prefix=".whisper-", dir=str(out_dir)))
+    def _command(self, source: Path, out_dir: Path, language: str | None) -> list[str]:
+        """The mlx_whisper call of one file: the same flags for the first pass and the second."""
         cmd = [
-            self.exe, str(audio),
-            "--output-dir", str(work_dir),
+            self.exe, str(source),
+            "--output-dir", str(out_dir),
             "--output-format", "json",
             "--model", self.model,
             "--condition-on-previous-text", "False",
@@ -689,11 +1175,22 @@ class MlxBackend(WhisperBackend):
             cmd += ["--language", language]
         if self.initial_prompt:
             cmd += ["--initial-prompt", self.initial_prompt]
+        return cmd
+
+    def transcribe_file(self, audio: Path, out_dir: Path, language: str | None,
+                        srt: bool = False) -> Path:
+        # The CLI writes only its .json (segments + word timings) into a private temp dir;
+        # .txt, .srt and .words.json are then built from those segments by the same
+        # function faster-whisper uses. The CLI's own .txt/.srt are never produced, and a
+        # user's `<name>.vtt` next to the media is never hit.
+        work_dir = Path(tempfile.mkdtemp(prefix=".whisper-", dir=str(out_dir)))
+        cmd = self._command(audio, work_dir, language)
         # Lock scope = exactly the window where the 2.9 GB model is resident, i.e. this
         # subprocess. Deliberately NOT the whole batch: a multi-hour mass run would then
         # starve pako's bot, and a voice message would hang until the lock timeout instead
         # of slipping in between chunks. Per-invocation keeps the one-model-at-a-time
-        # guarantee while letting the two callers interleave.
+        # guarantee while letting the two callers interleave. The second pass below takes
+        # the lock the same way, once per call.
         try:
             with whisper_lock():
                 subprocess.run(cmd, check=True)
@@ -710,9 +1207,31 @@ class MlxBackend(WhisperBackend):
         if not src.exists():
             return
         data = json.loads(src.read_text(encoding="utf-8"))
-        _write_transcript_files(out_dir, audio.stem, _segments_from_mlx_json(data),
-                                data.get("language") or language, self.model,
+        language = data.get("language") or language  # the second pass decodes in this language
+        segments = second_pass(
+            list(_segments_from_mlx_json(data)), audio,
+            lambda windows, samples: self._decode_windows(windows, samples, work_dir, language),
+            audio.stem)
+        _write_transcript_files(out_dir, audio.stem, segments, language, self.model,
                                 srt=srt, mlx_cli_rules=True)
+
+    def _decode_windows(self, windows, samples, work_dir: Path, language: str | None) -> list:
+        """One more mlx_whisper call over `windows` (see plan_cut for why they are joined into
+        one wav): own disk check and own lock, like the first call."""
+        import numpy as np
+        sub = work_dir / "second-pass"
+        sub.mkdir(exist_ok=True)
+        marks, slices = plan_cut(windows)
+        wav = sub / "windows.wav"
+        write_wav(wav, np.concatenate([samples[a:b] for a, b in slices]))
+        result = sub / "windows.json"
+        result.unlink(missing_ok=True)
+        cmd = self._command(wav, sub, language) + ["--clip-timestamps", cut_clips_arg(marks)]
+        _require_disk()
+        with whisper_lock():
+            subprocess.run(cmd, check=True)
+        data = json.loads(result.read_text(encoding="utf-8"))
+        return map_back(list(_segments_from_mlx_json(data)), marks)
 
 
 class FasterWhisperBackend(WhisperBackend):
@@ -734,12 +1253,9 @@ class FasterWhisperBackend(WhisperBackend):
             self._model = WhisperModel(self.model_name, compute_type=self.compute_type)
         return self._model
 
-    def transcribe_file(self, audio: Path, out_dir: Path, language: str | None,
-                        srt: bool = False) -> Path:
-        model = self._load()
-        segments, info = model.transcribe(
-            str(audio),
-            language=language,
+    def _decode_kwargs(self) -> dict:
+        """The decoding settings of the first pass and of the second."""
+        return dict(
             initial_prompt=self.initial_prompt or None,
             hotwords=self.initial_prompt or None,   # every window, not only the first (mlx has no equivalent)
             condition_on_previous_text=False,
@@ -748,12 +1264,31 @@ class FasterWhisperBackend(WhisperBackend):
             word_timestamps=True,
             hallucination_silence_threshold=2.0,
         )
-        raw_segments = [(seg.start, seg.end, seg.text,
-                         [(w.word, w.start, w.end, w.probability) for w in seg.words or ()])
-                        for seg in segments]
+
+    @staticmethod
+    def _as_tuples(segments) -> list:
+        return [(seg.start, seg.end, seg.text,
+                 [(w.word, w.start, w.end, w.probability) for w in seg.words or ()])
+                for seg in segments]
+
+    def transcribe_file(self, audio: Path, out_dir: Path, language: str | None,
+                        srt: bool = False) -> Path:
+        model = self._load()
+        segments, info = model.transcribe(str(audio), language=language, **self._decode_kwargs())
+        raw_segments = self._as_tuples(segments)
+        language = getattr(info, "language", None) or language  # the second pass decodes in it
+
+        def decode_windows(windows, samples) -> list:
+            # the model is loaded and the batch holds the lock already; the segments are
+            # a lazy generator, so a decode error shows up in `_as_tuples`, inside second_pass
+            found, _info = model.transcribe(samples, language=language,
+                                            clip_timestamps=clip_arg(windows),
+                                            **self._decode_kwargs())
+            return self._as_tuples(found)
+
+        raw_segments = second_pass(raw_segments, audio, decode_windows, audio.stem)
         return _write_transcript_files(
-            out_dir, audio.stem, raw_segments,
-            getattr(info, "language", None) or language, self.model_name, srt=srt)
+            out_dir, audio.stem, raw_segments, language, self.model_name, srt=srt)
 
 
 def _is_apple_silicon() -> bool:

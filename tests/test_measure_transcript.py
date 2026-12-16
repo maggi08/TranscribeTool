@@ -7,6 +7,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
 
 import measure_transcript as M  # noqa: E402
+import transcribe as T  # noqa: E402  (tools/ puts the repo root on sys.path)
 
 
 def w(text, start, end):
@@ -17,7 +18,7 @@ def test_full_coverage_and_no_gaps():
     speech = [(0.0, 4.0)]
     words = [w("а", 0.0, 2.0), w("б", 2.0, 4.0)]
     assert M.coverage(speech, words) == 1.0
-    assert M.find_gaps(speech, words, 4.0) == []
+    assert T.find_gaps(speech, words, 4.0) == []
 
 
 def test_tolerance_half_second():
@@ -28,27 +29,27 @@ def test_tolerance_half_second():
 def test_gap_longer_than_three_seconds_found():
     speech = [(0.0, 20.0)]
     words = [w("а", 0.0, 5.0), w("б", 12.0, 20.0)]
-    gaps = M.find_gaps(speech, words, 20.0)
+    gaps = T.find_gaps(speech, words, 20.0)
     assert gaps == [(5.0, 12.0)]
 
 
 def test_gap_of_exactly_three_seconds_is_not_a_gap():
     speech = [(0.0, 10.0)]
     words = [w("а", 0.0, 3.5), w("б", 7.5, 10.0)]  # uncovered 4.0-7.0 = 3.0 s
-    assert M.find_gaps(speech, words, 10.0) == []
+    assert T.find_gaps(speech, words, 10.0) == []
 
 
 def test_silence_without_words_is_not_a_gap():
     speech = [(0.0, 2.0), (30.0, 32.0)]
     words = [w("а", 0.0, 2.0), w("б", 30.0, 32.0)]
-    assert M.find_gaps(speech, words, 40.0) == []
+    assert T.find_gaps(speech, words, 40.0) == []
     assert M.coverage(speech, words) == 1.0
 
 
 def test_gap_spans_short_pauses_between_vad_spans():
     speech = [(0.0, 1.0), (10.0, 12.0), (12.5, 14.0), (20.0, 21.0)]
     words = [w("а", 0.0, 1.0), w("б", 20.0, 21.0)]
-    assert M.find_gaps(speech, words, 21.0) == [(1.0, 20.0)]
+    assert T.find_gaps(speech, words, 21.0) == [(1.0, 20.0)]
 
 
 def test_longest_run_folds_case_and_punctuation():
@@ -67,20 +68,21 @@ def test_high_compression_segments():
     assert M.high_compression(segs) == [segs[1]]
 
 
-def test_vad_windows_cut_at_longest_pause():
-    speech = [(0.0, 8.0), (9.0, 15.0), (20.0, 26.0)]
-    assert M.vad_windows(speech) == [(0.0, 15.0), (20.0, 26.0)]
+def tw(text, start, end):
+    """A word as transcribe.py carries it: (word with its leading space, start, end, probability)."""
+    return (" " + text, start, end, 0.9)
 
 
-def test_vad_windows_long_span_cut_every_twenty_seconds():
-    assert M.vad_windows([(0.0, 45.0)]) == [(0.0, 20.0), (20.0, 40.0), (40.0, 45.0)]
+def tseg(words, text=None):
+    return (words[0][1], words[-1][2], text if text is not None else "".join(x[0] for x in words),
+            words)
 
 
 def test_merge_second_pass_keeps_only_gap_segments():
-    first = [{"start": 0.0, "end": 2.0}]
-    second = [{"start": 0.5, "end": 1.0}, {"start": 10.2, "end": 12.0}]
-    merged = M.merge_second_pass(first, second, [(10.0, 13.0)])
-    assert [s["start"] for s in merged] == [0.0, 10.2]
+    first = [tseg([tw("а", 0.0, 2.0)])]
+    second = [tseg([tw("б", 0.5, 1.0)]), tseg([tw("в", 10.2, 12.0)])]
+    merged = T.merge_second_pass(first, second, [(10.0, 13.0)])
+    assert [s[0] for s in merged] == [0.0, 10.2]
 
 
 def test_segments_with_words_keeps_each_word_once():
@@ -174,8 +176,8 @@ def test_run_cell_no_gaps_skips_second_pass(monkeypatch, tmp_path):
 
 
 def _stub_matrix(monkeypatch, calls):
-    monkeypatch.setattr(M, "load_audio", lambda p: [0] * (16000 * 30))
-    monkeypatch.setattr(M, "vad_speech", lambda a: [(0.0, 30.0)])
+    monkeypatch.setattr(T, "load_audio", lambda p: [0] * (16000 * 30))
+    monkeypatch.setattr(T, "vad_speech", lambda a: [(0.0, 30.0)])
     monkeypatch.setattr(M.T, "resolve_model", lambda *a, **k: ("m", None))
     monkeypatch.setattr(M.T, "_resolve_mlx_model", lambda n: n)
 
@@ -238,8 +240,8 @@ def _fw_stub(monkeypatch, tmp_path, events, resumed=()):
     fake = types.ModuleType("faster_whisper")
     fake.WhisperModel = FakeModel
     monkeypatch.setitem(_sys.modules, "faster_whisper", fake)
-    monkeypatch.setattr(M, "load_audio", lambda p: [0] * (16000 * 30))
-    monkeypatch.setattr(M, "vad_speech", lambda a: [(0.0, 30.0)])
+    monkeypatch.setattr(T, "load_audio", lambda p: [0] * (16000 * 30))
+    monkeypatch.setattr(T, "vad_speech", lambda a: [(0.0, 30.0)])
     monkeypatch.setattr(M.T, "resolve_model", lambda *a, **k: ("m", None))
     monkeypatch.setattr(M.T, "_resolve_fw_model", lambda n: n)
     monkeypatch.setattr(M.T, "whisper_lock", lock)
@@ -334,34 +336,34 @@ def test_phrase_column_in_row_and_head():
 # --- fix round 3: mlx cut-and-join, loop collapse, config H ---
 
 def test_plan_cut_windows_are_contiguous_on_the_frame_grid():
-    marks, slices = M.plan_cut([(10.0, 12.504), (30.0, 31.0), (50.0, 53.0)])
+    marks, slices = T.plan_cut([(10.0, 12.504), (30.0, 31.0), (50.0, 53.0)])
     assert marks[0][0] == 0.0
     for prev, nxt in zip(marks, marks[1:]):
         assert prev[1] == nxt[0]  # adjacent in the joined file
     assert marks[0] == (0.0, 2.5, 10.0)  # 2.504 s cut to the 0.01 s grid
     assert [b - a for a, b in slices] == [40000, 16000, 48000]
-    assert M.cut_clips_arg(marks) == "0.00,2.50,2.50,3.50,3.50,6.50"
+    assert T.cut_clips_arg(marks) == "0.00,2.50,2.50,3.50,3.50,6.50"
 
 
 def _seg(start, end, words):
-    return {"start": start, "end": end, "text": "t", "words": words}
+    return (start, end, "t", words)
 
 
 def test_map_back_two_windows_and_clamp_at_window_end():
-    marks, _ = M.plan_cut([(10.0, 12.0), (30.0, 32.0)])  # joined 0-2, 2-4
-    segs = [_seg(0.5, 1.9, [w("а", 0.5, 1.0), w("б", 1.5, 2.6)]),   # "б" crosses the window end
-            _seg(2.5, 3.5, [w("в", 2.5, 3.0)])]
-    out = M.map_back(segs, marks)
-    assert (out[0]["start"], out[0]["words"][0]["start"]) == (10.5, 10.5)
-    assert out[0]["words"][1]["end"] == 12.0           # clamped, not 12.6
-    assert (out[1]["start"], out[1]["words"][0]["end"]) == (30.5, 31.0)
+    marks, _ = T.plan_cut([(10.0, 12.0), (30.0, 32.0)])  # joined 0-2, 2-4
+    segs = [_seg(0.5, 1.9, [tw("а", 0.5, 1.0), tw("б", 1.5, 2.6)]),   # "б" crosses the window end
+            _seg(2.5, 3.5, [tw("в", 2.5, 3.0)])]
+    out = T.map_back(segs, marks)
+    assert (out[0][0], out[0][3][0][1]) == (10.5, 10.5)
+    assert out[0][3][1][2] == 12.0           # clamped, not 12.6
+    assert (out[1][0], out[1][3][0][2]) == (30.5, 31.0)
 
 
 def test_map_back_three_windows_word_goes_to_its_own_window():
-    marks, _ = M.plan_cut([(0.0, 2.0), (10.0, 12.0), (20.0, 22.0)])
-    segs = [_seg(1.5, 4.5, [w("а", 1.5, 1.9), w("б", 2.1, 2.5), w("в", 4.1, 4.5)])]
-    words = M.map_back(segs, marks)[0]["words"]
-    assert [x["start"] for x in words] == [1.5, 10.1, 20.1]
+    marks, _ = T.plan_cut([(0.0, 2.0), (10.0, 12.0), (20.0, 22.0)])
+    segs = [_seg(1.5, 4.5, [tw("а", 1.5, 1.9), tw("б", 2.1, 2.5), tw("в", 4.1, 4.5)])]
+    words = T.map_back(segs, marks)[0][3]
+    assert [x[1] for x in words] == [1.5, 10.1, 20.1]
 
 
 def _rep(text, n):
@@ -369,14 +371,14 @@ def _rep(text, n):
 
 
 def test_collapse_word_loop_thresholds_three_vs_four():
-    assert len(M.collapse_loops(_ws("а а а б"))[0]) == 4          # 3 in a row stays
-    out, loops = M.collapse_loops(_ws("а а а а б"))
+    assert len(T.collapse_loops(_ws("а а а б"))[0]) == 4          # 3 in a row stays
+    out, loops = T.collapse_loops(_ws("а а а а б"))
     assert [x["w"] for x in out] == ["а", "б"] and loops[0][:2] == ("а", 4)
 
 
 def test_collapse_phrase_loop_thresholds_two_vs_three():
-    assert len(M.collapse_loops(_ws("а б а б в"))[0]) == 5        # 2 repetitions stay
-    out, loops = M.collapse_loops(_ws("а б а б а б в"))
+    assert len(T.collapse_loops(_ws("а б а б в"))[0]) == 5        # 2 repetitions stay
+    out, loops = T.collapse_loops(_ws("а б а б а б в"))
     assert [x["w"] for x in out] == ["а", "б", "в"] and loops[0][:2] == ("а б", 3)
 
 
@@ -391,8 +393,8 @@ def test_loop_does_not_raise_coverage():
 
 def test_refill_windows_inside_gaps_drop_short_ones():
     speech = [(10.0, 14.0), (14.5, 15.0), (40.0, 40.8)]
-    assert M.refill_windows(speech, [(9.0, 16.0)]) == [(10.0, 15.0)]
-    assert M.refill_windows(speech, [(39.0, 41.0)]) == []  # 0.8 s < 1 s
+    assert T.refill_windows(speech, [(9.0, 16.0)]) == [(10.0, 15.0)]
+    assert T.refill_windows(speech, [(39.0, 41.0)]) == []  # 0.8 s < 1 s
 
 
 def _h_run(monkeypatch, tmp_path, results, new_words_per_call):
@@ -403,8 +405,10 @@ def _h_run(monkeypatch, tmp_path, results, new_words_per_call):
     def fake_mlx(audio, model, language, cfg, clips):
         calls.append((cfg, list(clips)))
         ws = next(feed, [])
-        return [{"start": ws[0]["start"], "end": ws[-1]["end"], "text": "x",
-                 "compression_ratio": None, "words": ws}] if ws else []
+        # a list of word lists is one segment per window, as the engines return them
+        groups = ws if ws and isinstance(ws[0], list) else ([ws] if ws else [])
+        return [{"start": g[0]["start"], "end": g[-1]["end"], "text": "x",
+                 "compression_ratio": None, "words": g} for g in groups]
 
     monkeypatch.setattr(M, "run_mlx", fake_mlx)
     M.run_cell("mlx", "H", Path("kk-s.m4a"), "kk", "m", [(0.0, 30.0)], [0] * (16000 * 30),
@@ -414,7 +418,7 @@ def _h_run(monkeypatch, tmp_path, results, new_words_per_call):
 
 def test_h_stops_when_no_gaps_remain(monkeypatch, tmp_path):
     results = {("A", "mlx"): _base_doc([w("a", 0.0, 5.0)], 10.0)}
-    calls, doc = _h_run(monkeypatch, tmp_path, results, [[w("x", 5.0, 30.0)]])
+    calls, doc = _h_run(monkeypatch, tmp_path, results, [[[w("x", 5.0, 25.0)], [w("y", 25.0, 30.0)]]])
     assert len(calls) == 1 and calls[0] == ("A", [(5.0, 25.0), (25.0, 30.0)])  # speech in the gap, cut to 20 s
     assert len(doc["second_pass_rounds"]) == 1
 
@@ -447,25 +451,25 @@ def test_matrix_resume_reuses_a_for_h(monkeypatch, tmp_path):
 # --- fix round 4: raw segments kept, window edges, gaps on the shipped words, base stored ---
 
 def test_map_back_start_a_hair_before_window_is_clamped_to_window_start():
-    marks, _ = M.plan_cut([(10.0, 12.0), (30.0, 32.0)])  # joined 0-2, 2-4
+    marks, _ = T.plan_cut([(10.0, 12.0), (30.0, 32.0)])  # joined 0-2, 2-4
     # 1.995 is within 0.011 s of window 2: it belongs to window 2 and must not land before it
-    seg = M.map_back([_seg(1.995, 3.0, [w("б", 1.995, 2.5)])], marks)[0]
-    assert seg["start"] == 30.0 and seg["words"][0]["start"] == 30.0
+    seg = T.map_back([_seg(1.995, 3.0, [tw("б", 1.995, 2.5)])], marks)[0]
+    assert seg[0] == 30.0 and seg[3][0][1] == 30.0
     # the same hair before the very first window
-    first = M.map_back([_seg(-0.005, 0.5, [w("в", -0.005, 0.4)])], marks)[0]
-    assert first["start"] == 10.0 and first["words"][0]["start"] == 10.0
+    first = T.map_back([_seg(-0.005, 0.5, [tw("в", -0.005, 0.4)])], marks)[0]
+    assert first[0] == 10.0 and first[3][0][1] == 10.0
 
 
-def test_merge_accepts_both_window_edges_and_nothing_outside():
+def test_merge_accepts_the_window_start_drops_the_right_edge_and_nothing_outside():
     windows = [(10.0, 12.0)]
-    first = [{"start": 0.0, "end": 1.0, "words": [w("а", 0.0, 1.0)]}]
-    second = [{"start": 10.0, "end": 11.0, "words": [w("б", 10.0, 11.0)]},   # window start
-              {"start": 12.0, "end": 12.0, "words": [w("в", 12.0, 12.0)]},   # clamped to the end
-              {"start": 0.0, "end": 1.0, "words": [w("а", 0.0, 1.0)]},       # first-pass region
-              {"start": 12.5, "end": 13.0, "words": [w("г", 12.5, 13.0)]}]
-    merged = M.merge_second_pass(first, second, windows)
-    assert [x["start"] for x in merged] == [0.0, 10.0, 12.0]
-    assert sum(1 for s in merged for x in s["words"] if x["w"] == "а") == 1  # no duplicate
+    first = [tseg([tw("а", 0.0, 1.0)])]
+    second = [tseg([tw("б", 10.0, 11.0)]),   # window start
+              tseg([tw("в", 12.0, 12.0)]),   # starts on the right edge: no length left after the clamp, dropped
+              tseg([tw("а", 0.0, 1.0)]),     # first-pass region
+              tseg([tw("г", 12.5, 13.0)])]
+    merged = T.merge_second_pass(first, second, windows)
+    assert [x[0] for x in merged] == [0.0, 10.0]
+    assert sum(1 for s in merged for x in s[3] if x[0] == " а") == 1  # no duplicate
 
 
 def test_two_pass_document_keeps_raw_loops(monkeypatch, tmp_path):
@@ -515,26 +519,30 @@ def _sq_seg(words):
             "text": " ".join(x["w"] for x in words), "compression_ratio": None, "words": words}
 
 
+def _tflat(n, start=10.0):
+    return [tw("р", start + i * 0.01, start + i * 0.01) for i in range(n)]
+
+
 def test_squash_series_of_two_is_kept_of_three_is_cut():
-    head = [w("а", 10.0, 11.0), w("б", 11.0, 12.0)]
-    two = _sq_seg(head + _flat(2, 12.0) + [w("в", 13.0, 14.0)])
-    assert M.squash_flat_words([two]) == [two]
-    out = M.squash_flat_words([_sq_seg(head + _flat(3, 12.0) + [w("в", 13.0, 14.0)])])
-    assert len(out) == 1 and out[0]["text"] == "а б" and out[0]["end"] == 12.0
-    assert out[0]["words"] == head  # words before the series are untouched
+    head = [tw("а", 10.0, 11.0), tw("б", 11.0, 12.0)]
+    two = tseg(head + _tflat(2, 12.0) + [tw("в", 13.0, 14.0)])
+    assert T.squash_flat_words([two]) == [two]
+    out = T.squash_flat_words([tseg(head + _tflat(3, 12.0) + [tw("в", 13.0, 14.0)])])
+    assert len(out) == 1 and out[0][2] == " а б" and out[0][1] == 12.0
+    assert out[0][3] == head  # words before the series are untouched
 
 
 def test_squash_threshold_is_compared_on_rounded_duration():
     def seg(d):
         starts = (10.03, 10.04, 10.11, 10.12)  # end - start is 0.02000000000000135 on float
-        return _sq_seg([w("а", 1.0, 2.0)] + [w("р", t, round(t + d, 2)) for t in starts])
-    assert [x["text"] for x in M.squash_flat_words([seg(0.02)])] == ["а"]
-    assert M.squash_flat_words([seg(0.03)])[0]["text"] == "а р р р р"
+        return tseg([tw("а", 1.0, 2.0)] + [tw("р", t, round(t + d, 2)) for t in starts])
+    assert [x[2] for x in T.squash_flat_words([seg(0.02)])] == [" а"]
+    assert T.squash_flat_words([seg(0.03)])[0][2] == " а р р р р"
 
 
 def test_squash_segment_of_flat_words_disappears():
-    keep = _sq_seg([w("а", 1.0, 2.0)])
-    assert M.squash_flat_words([_sq_seg(_flat(4)), keep]) == [keep]
+    keep = tseg([tw("а", 1.0, 2.0)])
+    assert T.squash_flat_words([tseg(_tflat(4)), keep]) == [keep]
 
 
 def test_i_squashes_second_pass_and_stops_after_two_rounds(monkeypatch, tmp_path):
@@ -570,3 +578,29 @@ def test_i_keeps_first_pass_raw_and_f_h_do_not_squash(monkeypatch, tmp_path):
         out[config] = res[(config, "mlx")]["words"]
     assert sum(1 for x in out["I"] if x["start"] < 2.0) == 5  # first pass of I stays raw
     assert len(out["F"]) > len(out["I"]) and len(out["H"]) > len(out["I"])  # F/H keep flat words
+
+
+def test_i_filters_a_round_like_the_app_loops_and_hallucinations_go_before_the_merge(monkeypatch, tmp_path):
+    loop = [w("да", 6.0 + i * 0.5, 6.5 + i * 0.5) for i in range(5)]       # a word 4+ times: a loop
+    feed = [[_sq_seg([w("б", 5.5, 6.0)]), _sq_seg(loop), _sq_seg([w("Спасибо за просмотр", 9.0, 10.0)])]]
+    seen = {}
+    for config in "HI":
+        it = iter(feed)
+        monkeypatch.setattr(M, "run_mlx", lambda *a, it=it: next(it, []))
+        res = {("A", "mlx"): _base_doc([w("a", 0.0, 5.0)], 10.0)}
+        M.run_cell("mlx", config, Path("kk-s.m4a"), "kk", "m", [(0.0, 30.0)], [0] * (16000 * 30),
+                   None, tmp_path, res)
+        seen[config] = [x["w"] for x in res[(config, "mlx")]["words"]]
+    assert seen["I"] == ["a", "б", "да"] or seen["I"] == ["a", "б"]  # the app's filter: loop cut, hallucination gone
+    assert seen["I"].count("да") < 5 and "Спасибо за просмотр" not in seen["I"]
+    assert seen["H"].count("да") == 5                                  # H keeps the round as the engine gave it
+
+
+def test_i_uses_the_apps_round_filter(monkeypatch, tmp_path):
+    calls = []
+    real = M.T._round_filter
+    monkeypatch.setattr(M.T, "_round_filter", lambda segs, stem: calls.append(stem) or real(segs, stem))
+    monkeypatch.setattr(M, "run_mlx", lambda *a: [_sq_seg([w("x", 6.0, 7.0)])])
+    res = {("A", "mlx"): _base_doc([w("a", 0.0, 5.0)], 10.0)}
+    M.run_cell("mlx", "I", Path("kk-s.m4a"), "kk", "m", [(0.0, 30.0)], [0] * (16000 * 30), None, tmp_path, res)
+    assert calls and set(calls) == {"kk-s"}

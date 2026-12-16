@@ -206,14 +206,17 @@ def test_log_line_with_a_writer_without_encoding(monkeypatch):
             self.out = []
 
         def write(self, s):
+            s.encode("ascii")   # a writer that cannot take the letters: the first print raises
             self.out.append(s)
 
         def flush(self):
             pass
     w = W()
     monkeypatch.setattr("sys.stdout", w)
-    T._log_line("  Loop trimmed: қазақстан")
-    assert "қазақстан" in "".join(w.out)
+    with pytest.raises(UnicodeEncodeError):
+        print("  Loop trimmed: қазақстан")        # the writer does reject them ...
+    T._log_line("  Loop trimmed: қазақстан")       # ... so the escape branch runs, with ascii as the fallback
+    assert "".join(w.out).strip() == "Loop trimmed: \\u049b\\u0430\\u0437\\u0430\\u049b\\u0441\\u0442\\u0430\\u043d"
 
 
 def test_log_line_names_word_count_and_second(tmp_path, capsys):

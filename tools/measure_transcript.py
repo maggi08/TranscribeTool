@@ -38,10 +38,12 @@ Configurations:
   F  A, then a second pass only over the gaps through clip_timestamps
   G  C, then the same second pass (also with C's flags) over the gaps of C
   H  A, then up to 3 refill rounds while gaps > 3 s remain; the windows are the VAD speech inside
-     each gap (vad_windows, 20 s max, under 1 s dropped); stops early when a round adds no words
-  I  as H, but at most 2 rounds, and every round's segments are first cut by squash_flat_words:
-     from the first series of 3+ words of <= 0.02 s to the end of the segment (words the model
-     invented get a zero duration from DTW). The first pass is kept raw
+     each gap (T.vad_windows, 20 s max, under 1 s dropped); stops early when a round adds no words
+  I  as H, but at most 2 rounds, and every round's segments go through T._round_filter, the app's own
+     filter: T.squash_flat_words (from the first series of 3+ words of <= 0.02 s to the end of the
+     segment; words the model invented get a zero duration from DTW), then hallucinations and loops.
+     The first pass is kept raw. The round loop itself is this tool's: T.second_pass also loads the
+     audio, runs the VAD and swallows errors, none of which a measurement wants
 
 Times: the elapsed_s of a two-pass configuration (F, G, H, I) is the base plus its second pass(es). On
 mlx every round is a separate CLI call with its own model load, on faster-whisper the model is
@@ -59,7 +61,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import wave
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -68,107 +69,32 @@ sys.path.insert(0, str(ROOT))  # for `import transcribe`; sys.path[0] is already
 
 import transcribe as T  # noqa: E402
 
-TOLERANCE_S = 0.5
-MIN_GAP_S = 3.0
-MAX_WINDOW_S = 20.0
 CR_LIMIT = 2.4
 CONFIGS = "ABCDEFGHI"
 # Two-pass configurations: config -> the single-pass config whose result is the first pass.
 TWO_PASS_BASE = {"F": "A", "G": "C", "H": "A", "I": "A"}
-REFILL_ROUNDS = {"F": 1, "G": 1, "H": 3, "I": 2}  # H: windows are the VAD speech inside each gap
-MIN_REFILL_WINDOW_S = 1.0
+REFILL_ROUNDS = {"F": 1, "G": 1, "H": 3, "I": T.SECOND_PASS_ROUNDS}  # H: windows are the VAD speech inside each gap
 REFILL_BY_SPEECH = ("H", "I")  # these configs refill the VAD speech inside each gap, not the whole gap
-SQUASH_MAX_WORD_S = 0.02  # DTW gives a word the model invented (a repeat) a zero duration
-SQUASH_MIN_SERIES = 3     # one or two such words happen in real speech, three in a row do not
-SAMPLE_RATE = 16000
-FRAME_S = 0.01
-EDGE_S = 0.011  # tolerance on a window boundary (the joined file's frame rounding)
 BACKENDS = {"mlx": "mlx", "fw": "faster-whisper"}
 NA = "н/п"
-
-Span = tuple[float, float]
 
 
 # ---------------------------------------------------------------------------
 # Metrics (pure functions: spans and words in seconds)
 # ---------------------------------------------------------------------------
 
-def merge_spans(spans: list[Span]) -> list[Span]:
-    out: list[Span] = []
-    for start, end in sorted(spans):
-        if end < start:
-            continue
-        if out and start <= out[-1][1]:
-            out[-1] = (out[-1][0], max(out[-1][1], end))
-        else:
-            out.append((start, end))
-
-    return out
-
-
-def subtract_spans(base: list[Span], cut: list[Span]) -> list[Span]:
-    """`base` minus `cut`; both are merged first."""
-    result: list[Span] = []
-    cut = merge_spans(cut)
-    for start, end in merge_spans(base):
-        cursor = start
-        for c_start, c_end in cut:
-            if c_end <= cursor:
-                continue
-            if c_start >= end:
-                break
-            if c_start > cursor:
-                result.append((cursor, c_start))
-            cursor = max(cursor, c_end)
-        if cursor < end:
-            result.append((cursor, end))
-
-    return result
-
-
-def overlap_seconds(spans: list[Span], window: Span) -> float:
+def overlap_seconds(spans: list[T.Span], window: T.Span) -> float:
     return sum(max(0.0, min(end, window[1]) - max(start, window[0])) for start, end in spans)
 
 
-def span_total(spans: list[Span]) -> float:
-    return sum(end - start for start, end in spans)
-
-
-def word_spans(words: list[dict], tolerance: float = TOLERANCE_S) -> list[Span]:
-    return merge_spans([(max(0.0, w["start"] - tolerance), w["end"] + tolerance) for w in words])
-
-
-def coverage(speech: list[Span], words: list[dict], tolerance: float = TOLERANCE_S) -> float:
+def coverage(speech: list[T.Span], words: list[dict], tolerance: float = T.TOLERANCE_S) -> float:
     """Share (0..1) of the speech seconds that have a word within `tolerance`. No speech -> 1.0."""
-    total = span_total(merge_spans(speech))
+    total = T.span_total(T.merge_spans(speech))
     if total <= 0:
         return 1.0
-    uncovered = span_total(subtract_spans(speech, word_spans(words, tolerance)))
+    uncovered = T.span_total(T.subtract_spans(speech, T.word_spans(words, tolerance)))
 
     return (total - uncovered) / total
-
-
-def find_gaps(speech: list[Span], words: list[dict], duration: float,
-              min_gap: float = MIN_GAP_S, tolerance: float = TOLERANCE_S) -> list[Span]:
-    """Stretches without words that hold more than `min_gap` s of speech.
-
-    Reported from the end of the last word before the stretch to the start of the next word
-    (the file edges stay as they are), i.e. the span the transcript is silent about.
-    """
-    speech = merge_spans(speech)
-    covered = word_spans(words, tolerance)
-    total = max(duration, speech[-1][1] if speech else 0.0)
-    empty = subtract_spans([(0.0, total)], covered)
-    gaps: list[Span] = []
-    for window in empty:
-        inside = [(max(s, window[0]), min(e, window[1])) for s, e in speech
-                  if min(e, window[1]) > max(s, window[0])]
-        if inside and span_total(inside) > min_gap:
-            start = 0.0 if window[0] <= 0 else window[0] - tolerance
-            end = total if window[1] >= total else window[1] + tolerance
-            gaps.append((round(start, 2), round(end, 2)))
-
-    return gaps
 
 
 def longest_run(words: list[dict]) -> tuple[str, int, float]:
@@ -193,10 +119,10 @@ def high_compression(segments: list[dict], limit: float = CR_LIMIT) -> list[dict
     return [s for s in segments if (s.get("compression_ratio") or 0) > limit]
 
 
-def words_outside_speech(speech: list[Span], words: list[dict],
-                         tolerance: float = TOLERANCE_S) -> int:
+def words_outside_speech(speech: list[T.Span], words: list[dict],
+                         tolerance: float = T.TOLERANCE_S) -> int:
     """Words with no overlap with the speech widened by `tolerance`: text on silence."""
-    widened = merge_spans([(s - tolerance, e + tolerance) for s, e in speech])
+    widened = T.merge_spans([(s - tolerance, e + tolerance) for s, e in speech])
 
     return sum(1 for w in words
                if not any(w["start"] < e and w["end"] > s for s, e in widened))
@@ -230,42 +156,12 @@ def longest_phrase_repeat(words: list[dict], min_len: int = 2,
     return best
 
 
-def collapse_loops(words: list[dict]) -> tuple[list[dict], list[tuple]]:
-    """Words with loops cut as the app cuts them, and the loops found as (unit, reps, start, end).
-
-    The rule is `transcribe.find_loops`, so the tool and the app cannot disagree on what a loop
-    is. The input is the flat word list of the whole file: a loop the model spread over several
-    segments is cut here, while the app trims inside one segment and leaves it (the metric is
-    stricter on purpose; see test_loop_spread_over_segments_leaves_gap_that_h_refills). Words
-    that are only punctuation are dropped here.
-    """
-    ws = [w for w in words if T._normalize_phrase(w["w"])]
-    kept, found = T.find_loops([w["w"] for w in ws])
-    loops = [(unit, reps, ws[first]["start"], ws[last]["end"]) for unit, reps, first, last in found]
-
-    return [ws[i] for i in kept], loops
-
-
-def flat_words(segments: list[dict]) -> list[dict]:
-    return sorted((w for s in segments for w in s["words"]), key=lambda w: w["start"])
-
-
-def effective_words(segments: list[dict]) -> list[dict]:
-    """Words of `segments` as the metric sees them: no hallucinated segment, loops collapsed.
-
-    Used for the gaps and the progress of a refill round; the segments themselves stay raw.
-    """
-    shipped = [s for s in segments if not T.is_hallucination(s.get("text", ""))]
-
-    return collapse_loops(flat_words(shipped))[0]
-
-
 @dataclass
 class Metrics:
     duration: float
     speech_s: float
     coverage: float
-    gaps: list[Span]
+    gaps: list[T.Span]
     run_word: str
     run_len: int
     run_start: float
@@ -279,16 +175,16 @@ class Metrics:
     raw_coverage: float = 0.0
 
 
-def compute_metrics(speech: list[Span], doc: dict, duration: float) -> Metrics:
+def compute_metrics(speech: list[T.Span], doc: dict, duration: float) -> Metrics:
     words = doc.get("words") or []
     segments = doc.get("segments") or []
     run_word, run_len, run_start = longest_run(words)
     phrase, phrase_reps, phrase_start = longest_phrase_repeat(words)
-    eff, _loops = collapse_loops(words)  # coverage and gaps must not count a loop as speech
+    eff, _loops = T.collapse_loops(words)  # coverage and gaps must not count a loop as speech
 
     return Metrics(
-        duration=duration, speech_s=span_total(merge_spans(speech)),
-        coverage=coverage(speech, eff), gaps=find_gaps(speech, eff, duration),
+        duration=duration, speech_s=T.span_total(T.merge_spans(speech)),
+        coverage=coverage(speech, eff), gaps=T.find_gaps(speech, eff, duration),
         raw_coverage=coverage(speech, words),
         run_word=run_word, run_len=run_len, run_start=run_start, words=len(eff),
         bad_segments=high_compression(segments),
@@ -301,44 +197,6 @@ def compute_metrics(speech: list[Span], doc: dict, duration: float) -> Metrics:
 # ---------------------------------------------------------------------------
 # Audio, VAD, windows
 # ---------------------------------------------------------------------------
-
-def load_audio(path: Path):
-    from faster_whisper.audio import decode_audio
-    return decode_audio(str(path), sampling_rate=SAMPLE_RATE)
-
-
-def vad_speech(audio) -> list[Span]:
-    from faster_whisper.vad import get_speech_timestamps
-    return [(s["start"] / SAMPLE_RATE, s["end"] / SAMPLE_RATE) for s in get_speech_timestamps(audio)]
-
-
-def vad_windows(speech: list[Span], max_len: float = MAX_WINDOW_S) -> list[Span]:
-    """Speech spans glued into windows of at most `max_len` s, cut at the longest pause.
-
-    A single span longer than `max_len` has no pause to cut at: it is cut every `max_len` s.
-    """
-    spans = merge_spans(speech)
-    if not spans:
-        return []
-    if spans[-1][1] - spans[0][0] <= max_len:
-        return [(spans[0][0], spans[-1][1])]
-    if len(spans) == 1:
-        start, end = spans[0]
-        out: list[Span] = []
-        while start < end:
-            out.append((start, min(start + max_len, end)))
-            start += max_len
-
-        return out
-    pauses = [spans[i + 1][0] - spans[i][1] for i in range(len(spans) - 1)]
-    cut = pauses.index(max(pauses)) + 1
-
-    return vad_windows(spans[:cut], max_len) + vad_windows(spans[cut:], max_len)
-
-
-def clip_arg(windows: list[Span]) -> list[float]:
-    return [round(x, 3) for w in windows for x in w]
-
 
 # ---------------------------------------------------------------------------
 # Engines
@@ -356,6 +214,28 @@ def _word(text, start, end, prob) -> dict | None:
 
     return {"w": text, "start": round(float(start), 3), "end": round(float(end), 3),
             "p": None if prob is None else round(float(prob), 3)}
+
+
+def _tuples(segments: list[dict]) -> list:
+    """Segments as transcribe.py's functions take them: (start, end, text, [(word, start, end, prob)])."""
+    return [(s["start"], s["end"], s["text"],
+             [(w["w"], w["start"], w["end"], w.get("p")) for w in s["words"]]) for s in segments]
+
+
+def _dicts(segments: list, compression_ratio) -> list[dict]:
+    """The inverse of `_tuples`; `compression_ratio(i, segment)` gives the cr of each result."""
+    return [_seg(start, end, text, compression_ratio(i, (start, end, text, words)),
+                 [x for x in (_word(*w) for w in words) if x])
+            for i, (start, end, text, words) in enumerate(segments)]
+
+
+def _nearest_cr(source: list[dict]):
+    """cr of the source segment that starts nearest to a result segment (clamping moves a start
+    by a fraction of a second at most)."""
+    def lookup(_i: int, seg) -> float | None:
+        return min(source, key=lambda s: abs(s["start"] - seg[0]))["compression_ratio"] if source else None
+
+    return lookup
 
 
 def drop_hallucinations(doc: dict) -> dict:
@@ -408,80 +288,8 @@ def mlx_flags(config: str) -> list[str]:
     return flags
 
 
-Mark = tuple[float, float, float]  # (start in the joined file, end in the joined file, start in the original)
-
-
-def plan_cut(windows: list[Span]) -> tuple[list[Mark], list[tuple[int, int]]]:
-    """Joined-file layout of `windows` cut out back to back, on the 0.01 s frame grid.
-
-    Returns the marks (joined start, joined end, original start) and the sample slices of the
-    original audio. Each window starts exactly where the previous one ends.
-    """
-    step = int(SAMPLE_RATE * FRAME_S)
-    marks: list[Mark] = []
-    slices: list[tuple[int, int]] = []
-    pos = 0
-    for start, end in windows:
-        a = int(start * SAMPLE_RATE)
-        b = a + max(0, int(end * SAMPLE_RATE) - a) // step * step
-        marks.append((pos / SAMPLE_RATE, (pos + b - a) / SAMPLE_RATE, a / SAMPLE_RATE))
-        slices.append((a, b))
-        pos += b - a
-
-    return marks, slices
-
-
-def cut_clips_arg(marks: list[Mark]) -> str:
-    """--clip-timestamps of the joined file: cumulative boundaries, windows adjacent."""
-    return ",".join(f"{x:.2f}" for m in marks for x in m[:2])
-
-
-def _mark_for(t: float, marks: list[Mark]) -> Mark:
-    owner = marks[0]
-    for m in marks:
-        if m[0] - 0.011 <= t:
-            owner = m
-
-    return owner
-
-
-def map_back(segments: list[dict], marks: list[Mark]) -> list[dict]:
-    """Segment and word times of the joined file mapped back to the original audio.
-
-    Each segment and word goes to the window it starts in; times are clamped into that window
-    (a start a hair before it, which the joined file's 0.011 s tolerance allows, goes to the
-    window start; an end that crosses the window end goes to the window end).
-    """
-    def shift(t: float, m: Mark, clamp: bool) -> float:
-        out = t - m[0] + m[2]
-        return min(max(out, m[2]), m[2] + m[1] - m[0]) if clamp else out
-
-    out = []
-    for seg in segments:
-        m = _mark_for(seg["start"], marks)
-        words = []
-        for w in seg["words"]:
-            wm = _mark_for(w["start"], marks)
-            words.append({**w, "start": round(shift(w["start"], wm, True), 3),
-                          "end": round(shift(w["end"], wm, True), 3)})
-        out.append({**seg, "start": round(shift(seg["start"], m, True), 3),
-                    "end": round(shift(seg["end"], m, True), 3), "words": words})
-
-    return out
-
-
-def write_wav(path: Path, samples) -> None:
-    import numpy as np
-    pcm = (np.clip(samples, -1, 1) * 32767).astype("<i2")
-    with wave.open(str(path), "wb") as h:
-        h.setnchannels(1)
-        h.setsampwidth(2)
-        h.setframerate(SAMPLE_RATE)
-        h.writeframes(pcm.tobytes())
-
-
 def run_mlx(audio: Path, model: str, language: str | None, config: str,
-            clips: list[Span] | None) -> list[dict]:
+            clips: list[T.Span] | None) -> list[dict]:
     """One mlx_whisper run under the global lock. `clips` are windows of the original audio.
 
     mlx_whisper 0.4.3 never moves `seek` to the start of the next clip (mlx_whisper/transcribe.py
@@ -494,14 +302,14 @@ def run_mlx(audio: Path, model: str, language: str | None, config: str,
     if not exe:
         raise RuntimeError("mlx_whisper CLI not found in .venv")
     with tempfile.TemporaryDirectory(prefix=".measure-") as tmp:
-        marks: list[Mark] = []
+        marks: list[T.Mark] = []
         source = audio
         if clips and config != "E":
-            marks, slices = plan_cut(clips)
+            marks, slices = T.plan_cut(clips)
             import numpy as np
-            full = load_audio(audio)
+            full = T.load_audio(audio)
             source = Path(tmp) / "cut.wav"
-            write_wav(source, np.concatenate([full[a:b] for a, b in slices]))
+            T.write_wav(source, np.concatenate([full[a:b] for a, b in slices]))
         base = [exe, str(source), "--output-dir", tmp, "--output-name", "run", "--model", model]
         if language:
             base += ["--language", language]
@@ -513,7 +321,7 @@ def run_mlx(audio: Path, model: str, language: str | None, config: str,
         else:
             cmd = base + ["--output-format", "json"] + mlx_flags(config)
             if marks:
-                cmd += ["--clip-timestamps", cut_clips_arg(marks)]
+                cmd += ["--clip-timestamps", T.cut_clips_arg(marks)]
         T._require_disk()
         with T.whisper_lock():
             subprocess.run(cmd, check=True)
@@ -521,7 +329,11 @@ def run_mlx(audio: Path, model: str, language: str | None, config: str,
 
     segments = segments_from_mlx(data)
 
-    return map_back(segments, marks) if marks else segments
+    if not marks:
+        return segments
+    mapped = T.map_back(_tuples(segments), marks)  # one to one, in order
+
+    return _dicts(mapped, lambda i, _seg_t: segments[i]["compression_ratio"])
 
 
 def _mlx_run_main(argv: list[str]) -> None:
@@ -537,7 +349,7 @@ def _mlx_run_main(argv: list[str]) -> None:
     Path(out).write_text(json.dumps(result, ensure_ascii=False, default=float), encoding="utf-8")
 
 
-def fw_kwargs(config: str, clips: list[Span] | None) -> dict:
+def fw_kwargs(config: str, clips: list[T.Span] | None) -> dict:
     kw: dict = dict(condition_on_previous_text=False, compression_ratio_threshold=1.8,
                     temperature=0.0, word_timestamps=True, hallucination_silence_threshold=2.0)
     if config == "B":
@@ -548,13 +360,13 @@ def fw_kwargs(config: str, clips: list[Span] | None) -> dict:
         kw["temperature"] = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0]
         kw["compression_ratio_threshold"] = CR_LIMIT
     if clips:
-        kw["clip_timestamps"] = clip_arg(clips)
+        kw["clip_timestamps"] = T.clip_arg(clips)
 
     return kw
 
 
 def run_fw(model, audio_array, language: str | None, config: str,
-           clips: list[Span] | None) -> list[dict]:
+           clips: list[T.Span] | None) -> list[dict]:
     segments, _info = model.transcribe(audio_array, language=language, **fw_kwargs(config, clips))
     out = []
     for seg in segments:
@@ -580,17 +392,6 @@ def segments_with_words(doc: dict) -> list[dict]:
     return segments
 
 
-def merge_second_pass(first: list[dict], second: list[dict], windows: list[Span]) -> list[dict]:
-    """Segments of the second pass that start inside a gap window join the first pass by time.
-
-    A start on the window boundary counts (EDGE_S): map_back clamps a segment to its window, so a
-    start at the window end is a real second-pass segment, not a first-pass one.
-    """
-    extra = [s for s in second if any(a - EDGE_S <= s["start"] <= b + EDGE_S for a, b in windows)]
-
-    return sorted(first + extra, key=lambda s: (s["start"], s["end"]))
-
-
 # ---------------------------------------------------------------------------
 # Matrix
 # ---------------------------------------------------------------------------
@@ -609,50 +410,26 @@ def supported(config: str, backend: str) -> bool:
     return not (config == "B" and backend == "mlx")
 
 
-def refill_windows(speech: list[Span], gaps: list[Span]) -> list[Span]:
-    """Windows for configs H and I: the VAD speech inside each gap, cut to 20 s, windows under 1 s dropped."""
-    out: list[Span] = []
-    for g_start, g_end in gaps:
-        inside = [(max(a, g_start), min(b, g_end)) for a, b in merge_spans(speech)
-                  if min(b, g_end) > max(a, g_start)]
-        out += [w for w in vad_windows(inside) if w[1] - w[0] >= MIN_REFILL_WINDOW_S]
+def _merge(first: list[dict], second: list[dict], windows: list[T.Span], duration: float) -> list[dict]:
+    """T.merge_second_pass over dict segments: the first pass stays the same dicts (raw, with cr)."""
+    first_t = _tuples(first)
+    by_id = {id(t): d for t, d in zip(first_t, first)}
+    merged = T.merge_second_pass(first_t, _tuples(second), windows, duration)
+    added = _dicts([t for t in merged if id(t) not in by_id], _nearest_cr(second))
+    added_iter = iter(added)
 
-    return out
-
-
-def squash_flat_words(segments: list[dict]) -> list[dict]:
-    """Config I: in each segment cut the words from the first series of flat words to its end.
-
-    A series is SQUASH_MIN_SERIES+ words in a row of SQUASH_MAX_WORD_S or less. The text is rebuilt
-    from the kept words, the end is the end of the last kept word, a segment left empty is removed.
-    """
-    out: list[dict] = []
-    for seg in segments:
-        words = seg["words"]
-        keep = len(words)
-        for i in range(len(words) - SQUASH_MIN_SERIES + 1):
-            if all(round(x["end"] - x["start"], 3) <= SQUASH_MAX_WORD_S for x in words[i:i + SQUASH_MIN_SERIES]):
-                keep = i
-                break
-        if keep == len(words):
-            out.append(seg)
-        elif keep:
-            kept = words[:keep]
-            out.append(dict(seg, words=kept, end=kept[-1]["end"],
-                            text=" ".join(x["w"] for x in kept)))
-
-    return out
+    return [by_id[id(t)] if id(t) in by_id else next(added_iter) for t in merged]
 
 
 def run_cell(backend: str, config: str, sample: Path, language: str | None, model_label: str,
-             speech: list[Span], audio_array, fw_model, out_dir: Path, results: dict) -> None:
+             speech: list[T.Span], audio_array, fw_model, out_dir: Path, results: dict) -> None:
     """One configuration x backend x sample; fills `results[(config, backend)]` with the document."""
-    clips: list[Span] | None = None
+    clips: list[T.Span] | None = None
     if config == "D":
-        clips = vad_windows(speech)
+        clips = T.vad_windows(speech)
     started = time.monotonic()
 
-    def go(cfg: str, windows: list[Span] | None) -> list[dict]:
+    def go(cfg: str, windows: list[T.Span] | None) -> list[dict]:
         if backend == "mlx":
             return run_mlx(sample, model_label, language, cfg, windows)
         return run_fw(fw_model, audio_array, language, cfg, windows)
@@ -668,33 +445,33 @@ def run_cell(backend: str, config: str, sample: Path, language: str | None, mode
             _store(out_dir, results, base_cfg, backend, sample, base_doc)  # others reuse it
         else:
             first = segments_with_words(base_doc)
-        duration = len(audio_array) / SAMPLE_RATE
+        duration = len(audio_array) / T.SAMPLE_RATE
         second_started = time.monotonic()
         segments = list(first)  # raw: the saved document keeps loops visible
-        rounds: list[list[Span]] = []
+        rounds: list[list[T.Span]] = []
         for _round in range(REFILL_ROUNDS[config]):
-            seen = effective_words(segments)
-            gaps = find_gaps(speech, seen, duration=duration)
-            windows = (refill_windows(speech, gaps) if config in REFILL_BY_SPEECH else list(gaps))
+            seen = T.effective_words(_tuples(segments))
+            gaps = T.find_gaps(speech, seen, duration=duration)
+            windows = (T.refill_windows(speech, gaps) if config in REFILL_BY_SPEECH else list(gaps))
             if not windows:
                 break
             rounds.append(windows)
             found = go(base_cfg, windows)
             if config == "I":
-                found = squash_flat_words(found)
-            segments = merge_second_pass(segments, found, windows)
-            if len(effective_words(segments)) <= len(seen):
+                found = _dicts(T._round_filter(_tuples(found), sample.stem), _nearest_cr(found))
+            segments = _merge(segments, found, windows, duration)
+            if len(T.effective_words(_tuples(segments))) <= len(seen):
                 break  # the round added no words: another one would ask the same
         elapsed = base_doc.get("elapsed_s", 0.0) + (time.monotonic() - second_started)
         extra = {"config": config, "backend": backend, "elapsed_s": round(elapsed, 1),
-                 "second_pass_windows": clip_arg([w for r in rounds for w in r]),
-                 "second_pass_rounds": [clip_arg(r) for r in rounds]}
+                 "second_pass_windows": T.clip_arg([w for r in rounds for w in r]),
+                 "second_pass_rounds": [T.clip_arg(r) for r in rounds]}
     else:
         segments = go(config, clips)
         extra = {"config": config, "backend": backend,
                  "elapsed_s": round(time.monotonic() - started, 1)}
         if clips:
-            extra["clip_windows"] = clip_arg(clips)
+            extra["clip_windows"] = T.clip_arg(clips)
     _store(out_dir, results, config, backend, sample,
            doc_from_segments(language, model_label, segments, **extra))
 
@@ -738,8 +515,8 @@ def cmd_matrix(args: argparse.Namespace) -> int:
 
     prepared = {}
     for sample in samples:
-        audio_array = load_audio(sample)
-        prepared[sample] = (audio_array, vad_speech(audio_array), len(audio_array) / SAMPLE_RATE)
+        audio_array = T.load_audio(sample)
+        prepared[sample] = (audio_array, T.vad_speech(audio_array), len(audio_array) / T.SAMPLE_RATE)
     rows: dict[tuple, str] = {}
     for backend in backends:
         for sample in samples:
@@ -811,10 +588,10 @@ def print_report(metrics: Metrics, out=sys.stdout) -> None:
     p(f"VAD speech:      {metrics.speech_s:.1f} s ({metrics.speech_s / metrics.duration * 100:.0f} % of the file)"
       if metrics.duration else f"VAD speech:      {metrics.speech_s:.1f} s")
     p(f"Words:           {metrics.words}")
-    p(f"Speech covered:  {metrics.coverage * 100:.1f} % (words +-{TOLERANCE_S:g} s, loops collapsed); "
+    p(f"Speech covered:  {metrics.coverage * 100:.1f} % (words +-{T.TOLERANCE_S:g} s, loops collapsed); "
       f"raw {metrics.raw_coverage * 100:.1f} %")
-    p(f"Words outside VAD speech: {metrics.outside} (no overlap with speech +-{TOLERANCE_S:g} s)")
-    p(f"Gaps > {MIN_GAP_S:g} s inside speech: {len(metrics.gaps)}")
+    p(f"Words outside VAD speech: {metrics.outside} (no overlap with speech +-{T.TOLERANCE_S:g} s)")
+    p(f"Gaps > {T.MIN_GAP_S:g} s inside speech: {len(metrics.gaps)}")
     for start, end in metrics.gaps:
         p(f"  {start:.1f} - {end:.1f}  ({end - start:.1f} s)")
     if metrics.run_len:
@@ -835,9 +612,9 @@ def print_report(metrics: Metrics, out=sys.stdout) -> None:
 
 
 def cmd_report(args: argparse.Namespace) -> int:
-    audio = load_audio(Path(args.audio))
+    audio = T.load_audio(Path(args.audio))
     doc = load_doc(Path(args.words_json))
-    print_report(compute_metrics(vad_speech(audio), doc, len(audio) / SAMPLE_RATE))
+    print_report(compute_metrics(T.vad_speech(audio), doc, len(audio) / T.SAMPLE_RATE))
 
     return 0
 
