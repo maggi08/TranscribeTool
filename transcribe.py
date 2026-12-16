@@ -339,23 +339,6 @@ def is_hallucination(text: str) -> bool:
     return _normalize_phrase(text) in _HALLUCINATIONS_NORMALIZED
 
 
-def _filter_hallucinations_files(txt: Path, srt: Path | None) -> None:
-    """Drop hallucinated segments from files written by the mlx_whisper CLI.
-
-    Files are rewritten only when something was dropped.
-    """
-    if txt.exists():
-        lines = txt.read_text(encoding="utf-8").splitlines()
-        kept = [ln for ln in lines if not is_hallucination(ln)]
-        if len(kept) != len(lines):
-            txt.write_text("".join(ln + "\n" for ln in kept), encoding="utf-8")
-    if srt is not None and srt.exists():
-        cues = _read_srt(srt)
-        kept_cues = [c for c in cues if not is_hallucination(c[2])]
-        if len(kept_cues) != len(cues):
-            _write_srt(srt, kept_cues)
-
-
 # ---------------------------------------------------------------------------
 # Word timings — <name>.words.json
 # ---------------------------------------------------------------------------
@@ -399,6 +382,68 @@ def _segments_from_mlx_json(data: dict):
         yield (seg.get("start", 0.0), seg.get("end", 0.0), seg.get("text", ""),
                [(w.get("word"), w.get("start"), w.get("end"), w.get("probability"))
                 for w in seg.get("words") or []])
+
+
+def _mlx_cli_cues(segments) -> list[tuple[float, float, str]]:
+    """Cues exactly as the mlx_whisper CLI's WriteSRT builds them (word-timestamps mode,
+    default options): a cue is one segment, timed by its first and last WORD, text is the
+    words joined as they are (leading space kept inside the cue, no `-->` replacement),
+    a segment without words gives no cue, a cue over 1000 characters wraps its line.
+    """
+    cues: list[tuple[float, float, str]] = []
+    subtitle: list[tuple[str, float, float]] = []
+    line_len = 0
+    for _start, _end, _text, seg_words in segments:
+        for i, (word, w_start, w_end, _prob) in enumerate(seg_words or ()):
+            word = "" if word is None else str(word)
+            seg_break = i == 0 and len(subtitle) > 0
+            if line_len > 0 and line_len + len(word) <= 1000 and not seg_break:
+                line_len += len(word)
+            else:
+                word = word.strip()
+                if seg_break:
+                    cues.append(_cue_of(subtitle))
+                    subtitle = []
+                elif line_len > 0:
+                    word = "\n" + word
+                line_len = len(word.strip())
+            subtitle.append((word, float(w_start), float(w_end)))
+    if subtitle:
+        cues.append(_cue_of(subtitle))
+    return cues
+
+
+def _cue_of(subtitle) -> tuple[float, float, str]:
+    return subtitle[0][1], subtitle[-1][2], "".join(w for w, _s, _e in subtitle)
+
+
+def _write_transcript_files(out_dir: Path, stem: str, segments, language: str | None,
+                            model: str, srt: bool = False, mlx_cli_rules: bool = False) -> Path:
+    """Write <stem>.txt, <stem>.srt (when `srt`) and <stem>.words.json from ONE list of
+    segments (start, end, text, [(word, start, end, prob), ...]); both engines come here.
+
+    A hallucinated segment (is_hallucination) is absent from all three files.
+    `mlx_cli_rules` keeps the files byte-identical to what the mlx_whisper CLI wrote
+    before: an empty segment is an empty line in .txt, and .srt cues are timed by words.
+    """
+    segments = list(segments)
+    kept = [seg for seg in segments if not is_hallucination(seg[2])]
+    txt_path = out_dir / (stem + ".txt")
+    with txt_path.open("w", encoding="utf-8") as f:
+        for _start, _end, text, _words in kept:
+            text = text.strip()
+            if text or mlx_cli_rules:
+                f.write(text + "\n")
+    if srt:
+        if mlx_cli_rules:
+            cues = _mlx_cli_cues(kept)
+        else:
+            # faster-whisper: one cue per non-empty segment, timed by the segment
+            cues = [(st, en, tx.strip()) for st, en, tx, _w in kept if tx.strip()]
+        _write_srt(out_dir / (stem + ".srt"), cues)
+    _write_words_json(out_dir / (stem + ".words.json"),
+                      _build_words_doc(language, model, kept))
+    return txt_path
 
 
 def _read_words_json(path: Path) -> dict:
@@ -476,24 +521,24 @@ class MlxBackend(WhisperBackend):
         return self.model
 
     @staticmethod
-    def _buggy_output_path(audio: Path, out_dir: Path, ext: str = "txt") -> Path:
-        """mlx_whisper uses `pathlib.Path(stem).with_suffix('.txt')` which
+    def _buggy_output_path(audio: Path, out_dir: Path, ext: str) -> Path:
+        """mlx_whisper uses `pathlib.Path(stem).with_suffix('.json')` which
         wrongly treats text after any `.` in the stem as an extension.
-        Predict where it will actually write so we can rename afterwards.
+        Predict where it will actually write its .json so we can find it.
         """
         return (out_dir / audio.stem).with_suffix("." + ext)
 
     def transcribe_file(self, audio: Path, out_dir: Path, language: str | None,
                         srt: bool = False) -> Path:
-        # mlx_whisper takes ONE --output-format; .txt + .srt + word timings need "all",
-        # which also writes .vtt/.tsv/.json. Those go to a private temp dir and only
-        # .txt/.srt are moved out (the .json is turned into <name>.words.json), so a
-        # user's own `<name>.vtt` next to the media is never hit.
+        # The CLI writes only its .json (segments + word timings) into a private temp dir;
+        # .txt, .srt and .words.json are then built from those segments by the same
+        # function faster-whisper uses. The CLI's own .txt/.srt are never produced, and a
+        # user's `<name>.vtt` next to the media is never hit.
         work_dir = Path(tempfile.mkdtemp(prefix=".whisper-", dir=str(out_dir)))
         cmd = [
             self.exe, str(audio),
             "--output-dir", str(work_dir),
-            "--output-format", "all",
+            "--output-format", "json",
             "--model", self.model,
             "--condition-on-previous-text", "False",
             "--compression-ratio-threshold", "1.8",
@@ -513,33 +558,22 @@ class MlxBackend(WhisperBackend):
         try:
             with whisper_lock():
                 subprocess.run(cmd, check=True)
-
-            for ext in (("txt", "srt") if srt else ("txt",)):
-                written = work_dir / (audio.stem + "." + ext)
-                buggy = self._buggy_output_path(audio, work_dir, ext)
-                if written != buggy and buggy.exists() and not written.exists():
-                    buggy.rename(written)
-                if written.exists():
-                    os.replace(str(written), str(out_dir / written.name))
-            self._write_words(audio, work_dir, out_dir, language)
-            _filter_hallucinations_files(
-                out_dir / (audio.stem + ".txt"),
-                out_dir / (audio.stem + ".srt") if srt else None)
+            self._write_files(audio, work_dir, out_dir, language, srt)
         finally:
             shutil.rmtree(work_dir, ignore_errors=True)
         return out_dir / (audio.stem + ".txt")
 
-    def _write_words(self, audio: Path, work_dir: Path, out_dir: Path,
-                     language: str | None) -> None:
+    def _write_files(self, audio: Path, work_dir: Path, out_dir: Path,
+                     language: str | None, srt: bool) -> None:
         raw = self._buggy_output_path(audio, work_dir, "json")
         written = work_dir / (audio.stem + ".json")
         src = written if written.exists() else raw
         if not src.exists():
             return
         data = json.loads(src.read_text(encoding="utf-8"))
-        doc = _build_words_doc(data.get("language") or language, self.model,
-                               _segments_from_mlx_json(data))
-        _write_words_json(out_dir / (audio.stem + ".words.json"), doc)
+        _write_transcript_files(out_dir, audio.stem, _segments_from_mlx_json(data),
+                                data.get("language") or language, self.model,
+                                srt=srt, mlx_cli_rules=True)
 
 
 class FasterWhisperBackend(WhisperBackend):
@@ -575,25 +609,12 @@ class FasterWhisperBackend(WhisperBackend):
             word_timestamps=True,
             hallucination_silence_threshold=2.0,
         )
-        out_path = out_dir / (audio.stem + ".txt")
-        cues: list[tuple[float, float, str]] = []
-        raw_segments = []
-        with out_path.open("w", encoding="utf-8") as f:
-            for seg in segments:
-                text = seg.text.strip()
-                if text and not is_hallucination(text):
-                    f.write(text + "\n")
-                    cues.append((seg.start, seg.end, text))
-                raw_segments.append((seg.start, seg.end, text,
-                                     [(w.word, w.start, w.end, w.probability)
-                                      for w in seg.words or ()]))
-        if srt:
-            _write_srt(out_dir / (audio.stem + ".srt"), cues)
-        _write_words_json(
-            out_dir / (audio.stem + ".words.json"),
-            _build_words_doc(getattr(info, "language", None) or language,
-                             self.model_name, raw_segments))
-        return out_path
+        raw_segments = [(seg.start, seg.end, seg.text,
+                         [(w.word, w.start, w.end, w.probability) for w in seg.words or ()])
+                        for seg in segments]
+        return _write_transcript_files(
+            out_dir, audio.stem, raw_segments,
+            getattr(info, "language", None) or language, self.model_name, srt=srt)
 
 
 def _is_apple_silicon() -> bool:
