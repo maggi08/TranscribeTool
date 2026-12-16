@@ -51,8 +51,6 @@ if bin_dir and bin_dir.is_dir():
 hiddenimports = [
     "yt_dlp",
     "faster_whisper",
-    "faster_whisper.audio",
-    "faster_whisper.vad",
     "onnxruntime",
     "platformdirs",
     # The CLI scripts ship as data files, so PyInstaller cannot see their imports —

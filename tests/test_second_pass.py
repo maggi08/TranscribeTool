@@ -38,7 +38,9 @@ def test_windows_short_file_under_twenty_seconds_is_one_window():
 # --- engines as stubs ---
 
 def env(monkeypatch, seconds=30, speech=((0.0, 30.0),), disk=100.0):
-    monkeypatch.setattr(T, "load_audio", lambda path: np.zeros(int(RATE * seconds), dtype="float32"))
+    silence = lambda path: np.zeros(int(RATE * seconds), dtype="float32")  # noqa: E731
+    monkeypatch.setattr(T, "load_audio", silence)
+    monkeypatch.setattr(T, "load_audio_ffmpeg", silence)
     monkeypatch.setattr(T, "vad_speech", lambda audio: list(speech))
     monkeypatch.setattr(T, "_disk_free_gb", lambda: disk)
     monkeypatch.setattr(T, "_require_disk", lambda: None)
@@ -628,3 +630,145 @@ def test_mlx_killed_cli_keeps_the_first_pass(tmp_path, monkeypatch, capsys):
             fail_second=subprocess.CalledProcessError(-9, ["mlx_whisper"]))
     assert first_pass_only(tmp_path)
     assert "exited with code -9" in one_line(capsys)
+
+
+# --- one rule for the search of gaps and for the writing: a loop is cut inside a segment ---
+
+def _run_loop_case(tmp_path, monkeypatch, engine, groups, found):
+    """`groups`: the first-pass segments as lists of (text, start, end); `found`: the words of the
+    second pass per window, in the time of the original audio. Returns the written files."""
+    env(monkeypatch)
+    if engine == "fw":
+        first = [fw_seg([fw_word(t, a, b) for t, a, b in g]) for g in groups]
+        backend, _calls = fw_backend(first, [[fw_seg([fw_word(t, a, b) for t, a, b in w]) for w in found], []])
+        backend.transcribe_file(tmp_path / "clip.wav", tmp_path, None, srt=True)
+    else:
+        mlx_env(monkeypatch)
+        first = {"language": "kk", "segments": [mlx_seg([mlx_word(t, a, b) for t, a, b in g]) for g in groups]}
+        marks, _ = T.plan_cut([(w[0][1], w[-1][2]) for w in found])
+        joined = [mlx_seg([mlx_word(t, a - m[2] + m[0], b - m[2] + m[0]) for t, a, b in w])
+                  for w, m in zip(found, marks)]
+        run_mlx(tmp_path, monkeypatch, first, [joined, []])
+
+    return files(tmp_path)
+
+
+@pytest.mark.parametrize("engine", ["fw", "mlx"])
+def test_loop_over_two_segments_keeps_the_speech_under_it_once(tmp_path, monkeypatch, engine):
+    # 5-13 s and 13-25 s are loops of 8 and 12 repeats: each is cut to one word where it is written,
+    # so what is left under them is a gap; the speech found there goes in once, with a length
+    loop_a = [("қазақстан", float(i), float(i + 1)) for i in range(5, 13)]
+    loop_b = [("қазақстан", float(i), float(i + 1)) for i in range(13, 25)]
+    groups = [[(f"a{i}", float(i), float(i + 1)) for i in range(5)], loop_a, loop_b,
+              [(f"c{i}", float(i), float(i + 1)) for i in range(25, 30)]]
+    found = [[(f"r{i}", float(i), float(i + 1)) for i in range(6, 13)],
+             [(f"r{i}", float(i), float(i + 1)) for i in range(14, 25)]]
+    txt, _srt, doc = _run_loop_case(tmp_path, monkeypatch, engine, groups, found)
+    tokens = txt.split()
+    for i in list(range(6, 13)) + list(range(14, 25)):
+        assert tokens.count(f"r{i}") == 1, f"r{i}"          # nothing lost, nothing twice
+    assert tokens.count("қазақстан") == 2                   # one of each loop, as the writing cuts it
+    assert all(w["end"] > w["start"] for w in doc["words"])  # no word the clamp flattened
+    assert [w["w"] for w in doc["words"]] == tokens
+    starts = [w["start"] for w in doc["words"]]
+    assert starts == sorted(starts)
+    assert all(p["end"] <= n["start"] + 1e-9 for p, n in zip(doc["words"], doc["words"][1:]))
+
+
+@pytest.mark.parametrize("engine", ["fw", "mlx"])
+def test_four_calls_in_four_segments_are_speech_and_get_no_fifth(tmp_path, monkeypatch, engine):
+    env(monkeypatch, seconds=8, speech=((0.0, 8.0),))
+    marks = [(0.0, 0.5), (2.0, 2.5), (4.0, 4.5), (6.0, 6.5)]
+    if engine == "fw":
+        backend, calls = fw_backend([fw_seg([fw_word("Алло.", a, b)]) for a, b in marks],
+                                    [[fw_seg([fw_word("Алло.", 7.42, 7.5)])]])
+        backend.transcribe_file(tmp_path / "clip.wav", tmp_path, None, srt=True)
+        assert len(calls) == 1                                # no gap: no second call
+    else:
+        first = {"language": "kk", "segments": [mlx_seg([mlx_word("Алло.", a, b)]) for a, b in marks]}
+        commands = run_mlx(tmp_path, monkeypatch, first, [[mlx_seg([mlx_word("Алло.", 7.42, 7.5)])]])
+        assert len(commands) == 1
+    txt, _srt, doc = files(tmp_path)
+    assert txt.count("Алло.") == 4 and len(doc["words"]) == 4
+
+
+def test_loop_with_one_repeat_per_segment_is_kept_and_its_gap_is_not_refilled(tmp_path, monkeypatch):
+    # the known limit: the rule cuts inside a segment, so a series of one repeat per segment is
+    # neither cut nor seen as a gap
+    env(monkeypatch)
+    loop = [fw_seg([fw_word("қазақстан", float(i), float(i + 1))]) for i in range(5, 25)]
+    backend, calls = fw_backend([fw_seg(ladder(0, 5, "a"))] + loop + [fw_seg(ladder(25, 30, "c"))], [])
+    backend.transcribe_file(tmp_path / "clip.wav", tmp_path, None)
+    assert len(calls) == 1
+    assert (tmp_path / "clip.txt").read_text(encoding="utf-8").count("қазақстан") == 20
+
+
+# --- the mlx second pass: a short wait for the lock, the first pass's decoder ---
+
+def test_mlx_second_pass_waits_for_the_lock_briefly_the_first_pass_as_long_as_before(tmp_path, monkeypatch):
+    mlx_env(monkeypatch)
+    timeouts = []
+
+    @contextlib.contextmanager
+    def lock(*a, **k):
+        timeouts.append((a, k))
+        yield
+
+    def fake_run(cmd, check):
+        out_dir = Path(cmd[cmd.index("--output-dir") + 1])
+        if "--clip-timestamps" in cmd:
+            (out_dir / "windows.json").write_text(json.dumps({"language": "kk", "segments": []}), encoding="utf-8")
+        else:
+            (out_dir / "clip.json").write_text(json.dumps(FIRST_MLX, ensure_ascii=False), encoding="utf-8")
+
+    monkeypatch.setattr(T.subprocess, "run", fake_run)
+    monkeypatch.setattr(T, "whisper_lock", lock)
+    T.MlxBackend("mlx_whisper_stub", "tiny").transcribe_file(tmp_path / "clip.wav", tmp_path, None)
+    assert T.SECOND_PASS_LOCK_TIMEOUT == 120
+    assert timeouts == [((), {}), ((120,), {})]    # the first call: the default (an hour); the second: 120 s
+
+
+def test_mlx_second_pass_decodes_with_ffmpeg_and_fw_with_pyav(tmp_path, monkeypatch):
+    mlx_env(monkeypatch)
+    used = []
+    monkeypatch.setattr(T, "load_audio", lambda p: used.append("pyav") or np.zeros(RATE * 30, dtype="float32"))
+    monkeypatch.setattr(T, "load_audio_ffmpeg", lambda p: used.append("ffmpeg") or np.zeros(RATE * 30, dtype="float32"))
+    run_mlx(tmp_path, monkeypatch, FIRST_MLX, [[]])
+    assert used == ["ffmpeg"]
+    used.clear()
+    backend, _calls = fw_backend(FIRST_FW, [[]])
+    backend.transcribe_file(tmp_path / "clip.wav", tmp_path, None)
+    assert used == ["pyav"]
+
+
+def test_mlx_ffmpeg_failure_is_a_second_pass_failure_the_first_pass_stays(tmp_path, monkeypatch, capsys):
+    mlx_env(monkeypatch)
+
+    def broken(path):
+        raise RuntimeError("ffmpeg could not decode the audio: Invalid data")
+
+    monkeypatch.setattr(T, "load_audio_ffmpeg", broken)
+    commands = run_mlx(tmp_path, monkeypatch, FIRST_MLX, [])
+    assert first_pass_only(tmp_path) and len(commands) == 1
+    assert "ffmpeg could not decode" in one_line(capsys)
+
+
+def test_load_audio_ffmpeg_runs_the_command_of_mlx_whisper_and_reports_a_failure(monkeypatch):
+    seen = []
+
+    def fake_run(cmd, capture_output, check):
+        seen.append(cmd)
+        return SimpleNamespace(stdout=np.array([0, 16384, -32768], dtype="<i2").tobytes())
+
+    monkeypatch.setattr(T.subprocess, "run", fake_run)
+    out = T.load_audio_ffmpeg(Path("x.mkv"))
+    assert out.dtype == np.float32 and out.tolist() == [0.0, 0.5, -1.0]
+    assert seen[0] == ["ffmpeg", "-nostdin", "-i", "x.mkv", "-threads", "0", "-f", "s16le", "-ac", "1",
+                       "-acodec", "pcm_s16le", "-ar", "16000", "-"]
+
+    def failing(cmd, capture_output, check):
+        raise subprocess.CalledProcessError(1, cmd, stderr=b"moov atom not found")
+
+    monkeypatch.setattr(T.subprocess, "run", failing)
+    with pytest.raises(RuntimeError, match="moov atom not found"):
+        T.load_audio_ffmpeg(Path("x.mkv"))

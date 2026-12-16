@@ -273,6 +273,9 @@ def _require_disk() -> None:
 # ---------------------------------------------------------------------------
 
 LOCK_TIMEOUT = int(os.environ.get("WHISPER_LOCK_TIMEOUT", "3600"))
+# The mlx second pass waits this long at most (the finished first pass is not written until it
+# stops waiting; pako's bot kills the process an hour after the start): then the first pass is kept.
+SECOND_PASS_LOCK_TIMEOUT = 120
 
 
 def _lock_path() -> Path:
@@ -479,8 +482,7 @@ def _shippable(segments, stem: str, quiet: bool = False) -> list:
     """The segments as they are written: no hallucination, loops trimmed, and no segment that
     the trim turned into a hallucination. The one rule of the written files, of the neighbours a
     second-pass segment is clamped against and of a round's result."""
-    trim = (lambda seg: _trim_segment(seg, stem, quiet=True)) if quiet else (lambda seg: _trim_segment(seg, stem))
-    kept = [trim(s) for s in segments if not is_hallucination(s[2])]
+    kept = [_trim_segment(s, stem, quiet=quiet) for s in segments if not is_hallucination(s[2])]
 
     return [t for t in kept if t is not None and not is_hallucination(t[2])]
 
@@ -576,37 +578,45 @@ def find_gaps(speech: list[Span], words: list[dict], duration: float,
     return gaps
 
 
-def collapse_loops(words: list[dict]) -> tuple[list[dict], list[tuple]]:
-    """Words ({"w", "start", "end"}) with loops cut by `find_loops`, and the loops found as
-    (unit, repetitions, start, end). The words of the whole file are one flat list, so a loop
-    spread over several segments is cut here, while `_trim_segment` trims inside one segment and
-    leaves it. Words that are only punctuation are dropped."""
-    ws = [w for w in words if _normalize_phrase(w["w"])]
-    kept, found = find_loops([w["w"] for w in ws])
-    loops = [(unit, reps, ws[first]["start"], ws[last]["end"]) for unit, reps, first, last in found]
-
-    return [ws[i] for i in kept], loops
-
-
 def effective_words(segments) -> list[dict]:
-    """Words of `segments` (start, end, text, words) as they count for the gaps: no hallucinated
-    segment, no word without times, loops collapsed (`collapse_loops`), in time order."""
+    """Words ({"w", "start", "end"}) that the written files will hold for `segments` (start, end,
+    text, words), in time order: the words of `_shippable(segments)`, so no hallucinated segment
+    and the loops cut by the same rule as when writing (inside one segment), and no word without
+    times. The gaps are looked for in exactly this, so what is called a gap is what is missing
+    from the files.
+
+    Limit: a loop whose repeats come one per segment is not cut by that rule, so its words count
+    as speech and the speech under such a loop is not decoded again."""
     words = []
-    for _start, _end, text, seg_words in segments:
-        if is_hallucination(text):
-            continue
+    for _start, _end, _text, seg_words in _shippable(segments, "", quiet=True):
         for word, w_start, w_end, _prob in seg_words or ():
             if w_start is not None and w_end is not None and str(word or "").strip():
                 words.append({"w": str(word).strip(), "start": float(w_start), "end": float(w_end)})
     words.sort(key=lambda w: w["start"])
 
-    return collapse_loops(words)[0]
+    return words
 
 
 def load_audio(path: Path):
     """The whole file as mono float32 at 16 kHz (faster-whisper's decoder)."""
     from faster_whisper.audio import decode_audio
     return decode_audio(str(path), sampling_rate=SAMPLE_RATE)
+
+
+def load_audio_ffmpeg(path: Path):
+    """The whole file as mono float32 at 16 kHz, decoded by ffmpeg with the command of
+    mlx_whisper/audio.py (the same choice of the audio track as its first pass); RuntimeError
+    when ffmpeg fails."""
+    import numpy as np
+    cmd = ["ffmpeg", "-nostdin", "-i", str(path), "-threads", "0", "-f", "s16le", "-ac", "1",
+           "-acodec", "pcm_s16le", "-ar", str(SAMPLE_RATE), "-"]
+    try:
+        out = subprocess.run(cmd, capture_output=True, check=True).stdout
+    except subprocess.CalledProcessError as exc:
+        tail = (exc.stderr or b"").decode("utf-8", "replace").strip()[-200:]
+        raise RuntimeError(f"ffmpeg could not decode the audio: {tail}") from exc
+
+    return np.frombuffer(out, np.int16).astype(np.float32) / 32768.0
 
 
 def vad_speech(audio) -> list[Span]:
@@ -927,26 +937,27 @@ def _second_pass_reason(exc: BaseException) -> str:
     return " ".join(reason.split())[:200]
 
 
-def second_pass(segments, audio: Path, decode_windows, stem: str) -> list:
+def second_pass(segments, audio: Path, decode_windows, stem: str, load=None) -> list:
     """First-pass `segments` (start, end, text, words) plus the speech the first pass skipped.
 
     One function for both engines. `decode_windows(windows, samples)` is the engine: it decodes
     the windows (original-audio seconds; `samples` is the whole file at 16 kHz) and returns
     segments in the same format with times of the original audio. The file is decoded and VAD
-    run once; without a gap nothing is decoded again. Gaps are looked for in the words that
-    count (no hallucination, loops collapsed), so a loop is not mistaken for speech. A round
+    run once; without a gap nothing is decoded again. Gaps are looked for in the words that will
+    be written (`effective_words`: no hallucination, loops cut as when writing). A round
     result is cut and filtered before it is merged and before the "added words" check.
 
     A failure (no faster-whisper or onnxruntime, a decode error, mlx_whisper failing, a low disk,
     the lock timing out) costs only the second pass: one line is printed and the segments so far
-    are returned. A cancel from the GUI (BaseException) and Ctrl-C go through.
+    are returned. `load(audio)` decodes the file (default `load_audio`, PyAV; mlx passes the ffmpeg
+    decoder its first pass listens with). A cancel from the GUI (BaseException) and Ctrl-C go through.
     """
     current = list(segments)
     try:
         free = _disk_free_gb()
         if free < MIN_DISK_GB:
             raise _SecondPassSkipped(f"only {free:.1f} GB free on disk")
-        samples = load_audio(audio)
+        samples = (load or load_audio)(audio)
         duration = len(samples) / SAMPLE_RATE
         speech = vad_speech(samples)
         for number in range(1, SECOND_PASS_ROUNDS + 1):
@@ -974,7 +985,7 @@ def second_pass(segments, audio: Path, decode_windows, stem: str) -> list:
 
 def _word_entry(word, start, end, prob) -> dict | None:
     """One `{"w","start","end","p"}` record; None for an empty or untimed word."""
-    text = str(word).strip()
+    text = str(word or "").strip()
     if not text or start is None or end is None:
         return None
     return {"w": text, "start": round(float(start), 3), "end": round(float(end), 3),
@@ -1211,7 +1222,7 @@ class MlxBackend(WhisperBackend):
         segments = second_pass(
             list(_segments_from_mlx_json(data)), audio,
             lambda windows, samples: self._decode_windows(windows, samples, work_dir, language),
-            audio.stem)
+            audio.stem, load=load_audio_ffmpeg)
         _write_transcript_files(out_dir, audio.stem, segments, language, self.model,
                                 srt=srt, mlx_cli_rules=True)
 
@@ -1228,7 +1239,7 @@ class MlxBackend(WhisperBackend):
         result.unlink(missing_ok=True)
         cmd = self._command(wav, sub, language) + ["--clip-timestamps", cut_clips_arg(marks)]
         _require_disk()
-        with whisper_lock():
+        with whisper_lock(min(LOCK_TIMEOUT, SECOND_PASS_LOCK_TIMEOUT)):
             subprocess.run(cmd, check=True)
         data = json.loads(result.read_text(encoding="utf-8"))
         return map_back(list(_segments_from_mlx_json(data)), marks)

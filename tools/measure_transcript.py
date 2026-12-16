@@ -9,19 +9,20 @@ Two modes (run with the app venv; not bundled into the .app):
       compression_ratio is above 2.4 (when the file carries it).
 
   .venv/bin/python tools/measure_transcript.py matrix --samples A.m4a B.m4a \
-        --configs A,B,C,D,E,F,G --backends mlx,fw --out DIR
+        --configs A,B,C,D,E,F,G,H,I --backends mlx,fw --out DIR
       Runs the engines itself (mlx_whisper CLI / faster_whisper in process) with the decoding flags
       of each configuration, under the global whisper lock, writes DIR/<cfg>-<backend>-<sample>.words.json
-      and prints one table row per configuration x backend x sample. F and G reuse the A / C result
-      of the same run (or of --resume) as their first pass.
+      and prints one table row per configuration x backend x sample. The two-pass configurations reuse
+      the result of their base as the first pass: F, H and I that of A, G that of C (of the same
+      run or of --resume). The default is all nine, A..I.
 
 Definitions:
   coverage  share of the VAD speech seconds that fall within +-0.5 s of at least one word
   coverage, gaps and the word count are computed with loops collapsed by the app's own rule,
             transcribe.find_loops (see its docstring), so a loop is not speech; the words of the
-            whole file are one flat list, so a loop spread over several segments counts as a
-            loop here while the app, which trims inside a segment, keeps it: the metric is
-            stricter than the app on purpose; the longest run / phrase repeat are computed on
+            whole file are one flat list (`collapse_loops` here), so a loop spread over several
+            segments counts as a loop here while the app, which trims inside a segment, keeps
+            it: the metric is stricter than the app on purpose; the longest run / phrase repeat are computed on
             the raw words and stay visible
   outside   words lying entirely outside VAD speech (no overlap with speech widened by +-0.5 s):
             text on silence
@@ -83,8 +84,16 @@ NA = "н/п"
 # Metrics (pure functions: spans and words in seconds)
 # ---------------------------------------------------------------------------
 
-def overlap_seconds(spans: list[T.Span], window: T.Span) -> float:
-    return sum(max(0.0, min(end, window[1]) - max(start, window[0])) for start, end in spans)
+def collapse_loops(words: list[dict]) -> tuple[list[dict], list[tuple]]:
+    """Words ({"w", "start", "end"}) with loops cut by `T.find_loops`, and the loops found as
+    (unit, repetitions, start, end). The words of the whole file are one flat list, so a loop
+    spread over several segments is cut here, while the app trims inside one segment and keeps
+    it: the metric is stricter than the app. Words that are only punctuation are dropped."""
+    ws = [w for w in words if T._normalize_phrase(w["w"])]
+    kept, found = T.find_loops([w["w"] for w in ws])
+    loops = [(unit, reps, ws[first]["start"], ws[last]["end"]) for unit, reps, first, last in found]
+
+    return [ws[i] for i in kept], loops
 
 
 def coverage(speech: list[T.Span], words: list[dict], tolerance: float = T.TOLERANCE_S) -> float:
@@ -180,7 +189,7 @@ def compute_metrics(speech: list[T.Span], doc: dict, duration: float) -> Metrics
     segments = doc.get("segments") or []
     run_word, run_len, run_start = longest_run(words)
     phrase, phrase_reps, phrase_start = longest_phrase_repeat(words)
-    eff, _loops = T.collapse_loops(words)  # coverage and gaps must not count a loop as speech
+    eff, _loops = collapse_loops(words)  # coverage and gaps must not count a loop as speech
 
     return Metrics(
         duration=duration, speech_s=T.span_total(T.merge_spans(speech)),
@@ -195,25 +204,12 @@ def compute_metrics(speech: list[T.Span], doc: dict, duration: float) -> Metrics
 
 
 # ---------------------------------------------------------------------------
-# Audio, VAD, windows
-# ---------------------------------------------------------------------------
-
-# ---------------------------------------------------------------------------
 # Engines
 # ---------------------------------------------------------------------------
 
 def _seg(start, end, text, cr, words) -> dict:
     return {"start": round(float(start), 3), "end": round(float(end), 3), "text": text.strip(),
             "compression_ratio": None if cr is None else round(float(cr), 3), "words": words}
-
-
-def _word(text, start, end, prob) -> dict | None:
-    text = (text or "").strip()
-    if not text or start is None or end is None:
-        return None
-
-    return {"w": text, "start": round(float(start), 3), "end": round(float(end), 3),
-            "p": None if prob is None else round(float(prob), 3)}
 
 
 def _tuples(segments: list[dict]) -> list:
@@ -225,7 +221,7 @@ def _tuples(segments: list[dict]) -> list:
 def _dicts(segments: list, compression_ratio) -> list[dict]:
     """The inverse of `_tuples`; `compression_ratio(i, segment)` gives the cr of each result."""
     return [_seg(start, end, text, compression_ratio(i, (start, end, text, words)),
-                 [x for x in (_word(*w) for w in words) if x])
+                 [x for x in (T._word_entry(*w) for w in words) if x])
             for i, (start, end, text, words) in enumerate(segments)]
 
 
@@ -270,7 +266,7 @@ def doc_from_segments(language: str | None, model: str, segments: list[dict],
 def segments_from_mlx(data: dict) -> list[dict]:
     out = []
     for seg in data.get("segments") or []:
-        words = [w for w in (_word(x.get("word"), x.get("start"), x.get("end"), x.get("probability"))
+        words = [w for w in (T._word_entry(x.get("word"), x.get("start"), x.get("end"), x.get("probability"))
                              for x in seg.get("words") or []) if w]
         out.append(_seg(seg.get("start", 0.0), seg.get("end", 0.0), seg.get("text", ""),
                         seg.get("compression_ratio"), words))
@@ -304,7 +300,7 @@ def run_mlx(audio: Path, model: str, language: str | None, config: str,
     with tempfile.TemporaryDirectory(prefix=".measure-") as tmp:
         marks: list[T.Mark] = []
         source = audio
-        if clips and config != "E":
+        if clips:
             marks, slices = T.plan_cut(clips)
             import numpy as np
             full = T.load_audio(audio)
@@ -370,7 +366,7 @@ def run_fw(model, audio_array, language: str | None, config: str,
     segments, _info = model.transcribe(audio_array, language=language, **fw_kwargs(config, clips))
     out = []
     for seg in segments:
-        words = [w for w in (_word(x.word, x.start, x.end, x.probability) for x in seg.words or ())
+        words = [w for w in (T._word_entry(x.word, x.start, x.end, x.probability) for x in seg.words or ())
                  if w]
         out.append(_seg(seg.start, seg.end, seg.text, seg.compression_ratio, words))
 

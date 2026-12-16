@@ -140,16 +140,27 @@ a single word. So each file is decoded in two steps, the same on both engines:
    duration, so a segment is cut from the first run of three such words.
 
 Along the way a word repeated 4+ times, or a phrase of 2-5 words repeated 3+ times, is cut down to
-one occurrence (the model's loops), and a loop is never counted as speech, so the gap under it is
-refilled. Each cut is logged as `Loop trimmed`. mlx_whisper 0.4.3 mishandles several separate
+one occurrence inside its segment (the model's loops); each cut is logged as `Loop trimmed`. The gaps
+are looked for in the words that will be written, so a loop cut inside a segment leaves a gap that is
+refilled. One limit: a loop whose repeats come one to a segment is not cut, and the speech under it
+is not decoded again. mlx_whisper 0.4.3 mishandles several separate
 windows (it starts every window after the first in the wrong place), so for mlx the windows are cut
 into one temporary wav, decoded in a separate `mlx_whisper` call (under the same lock and disk check)
-and the times are mapped back.
+and the times are mapped back; the second call waits for the lock for at most 2 minutes, then the
+first pass is saved as it is. For mlx the sound of the second pass is decoded by ffmpeg, as the first
+pass does, so both listen to the same audio track.
 
 On the 2-minute news sample this took speech coverage from 55 % (mlx) and 66 % (faster-whisper) to
-98 %; the run is about 1.9-2× slower, only for files that have gaps. A file without gaps costs a
-decode and a VAD pass. If the second pass cannot run (no `onnxruntime`, low disk, a failed
-`mlx_whisper` call), one line says so and the first pass is saved as it is.
+98 %; the run was up to 1.98x slower there, only for files that have gaps (up to two rounds; with a
+nearly empty first pass the worst case is up to 3x). A file without gaps costs a decode and a VAD
+pass. If the second pass cannot run (no `onnxruntime`, low disk, a failed `mlx_whisper` call, the
+lock busy), one line says so and the first pass is saved as it is.
+
+**Old transcripts are not redone.** A file that already has its `<name>.txt` (and `<name>.srt` when
+you ask for `--srt`) is skipped, including a file whose second pass failed, and a stale entry in
+`.transcribe_done.log` does not skip a file without a `.txt`. To transcribe a file again with the
+second pass, delete its `<name>.txt` and run the same command again; the `.srt`, `.words.json` and
+the log entry need no care, they are overwritten.
 
 #### Memory safety — read this if the Mac ever reboots on you
 

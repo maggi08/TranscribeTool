@@ -120,7 +120,7 @@ def test_no_loop_files_equal_files_with_filter_off(tmp_path, monkeypatch):
         d1.mkdir(parents=True), d2.mkdir(parents=True)
         T._write_transcript_files(d1, "a", segs, "kk", "m", srt=True, mlx_cli_rules=mlx)
         with monkeypatch.context() as m:
-            m.setattr(T, "_trim_segment", lambda seg, stem: seg)
+            m.setattr(T, "_trim_segment", lambda seg, stem, quiet=False: seg)
             T._write_transcript_files(d2, "a", segs, "kk", "m", srt=True, mlx_cli_rules=mlx)
         for name in ("a.txt", "a.srt", "a.words.json"):
             assert (d1 / name).read_bytes() == (d2 / name).read_bytes()

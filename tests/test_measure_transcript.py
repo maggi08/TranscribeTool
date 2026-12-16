@@ -366,19 +366,15 @@ def test_map_back_three_windows_word_goes_to_its_own_window():
     assert [x[1] for x in words] == [1.5, 10.1, 20.1]
 
 
-def _rep(text, n):
-    return " ".join([text] * n)
-
-
 def test_collapse_word_loop_thresholds_three_vs_four():
-    assert len(T.collapse_loops(_ws("а а а б"))[0]) == 4          # 3 in a row stays
-    out, loops = T.collapse_loops(_ws("а а а а б"))
+    assert len(M.collapse_loops(_ws("а а а б"))[0]) == 4          # 3 in a row stays
+    out, loops = M.collapse_loops(_ws("а а а а б"))
     assert [x["w"] for x in out] == ["а", "б"] and loops[0][:2] == ("а", 4)
 
 
 def test_collapse_phrase_loop_thresholds_two_vs_three():
-    assert len(T.collapse_loops(_ws("а б а б в"))[0]) == 5        # 2 repetitions stay
-    out, loops = T.collapse_loops(_ws("а б а б а б в"))
+    assert len(M.collapse_loops(_ws("а б а б в"))[0]) == 5        # 2 repetitions stay
+    out, loops = M.collapse_loops(_ws("а б а б а б в"))
     assert [x["w"] for x in out] == ["а", "б", "в"] and loops[0][:2] == ("а б", 3)
 
 
@@ -480,14 +476,43 @@ def test_two_pass_document_keeps_raw_loops(monkeypatch, tmp_path):
     assert M.compute_metrics([(0.0, 30.0)], doc, 30.0).run_len == 8
 
 
-def test_loop_spread_over_segments_leaves_gap_that_h_refills(monkeypatch, tmp_path):
+def test_loop_cut_inside_each_segment_leaves_a_gap_that_h_refills(monkeypatch, tmp_path):
+    # changed: the round used to start because the app collapsed the words of the whole file; now the
+    # app looks for gaps in what it writes (T.effective_words: a loop is cut inside a segment), so the
+    # round starts because each of the three 8-repeat segments is cut to one word
     loop = [w("а", 5.0 + i * 1.0, 5.5 + i * 1.0) for i in range(24)]  # 5-29 s, in 3 segments
     segs = [{"start": 5.0 + 8 * k, "end": 13.0 + 8 * k, "text": "а", "compression_ratio": None,
              "words": loop[8 * k:8 * k + 8]} for k in range(3)]
     base = {"words": loop, "segments": [{k: v for k, v in x.items() if k != "words"} for x in segs],
             "elapsed_s": 5.0}
     calls, doc = _h_run(monkeypatch, tmp_path, {("A", "mlx"): base}, [[w("x", 10.0, 11.0)]])
-    assert calls and calls[0][0] == "A"  # the collapsed words leave a gap, so a round ran
+    assert calls and calls[0][0] == "A"  # the cut words leave a gap, so a round ran
+
+
+def test_loop_of_one_repeat_per_segment_starts_no_round_but_the_metric_stays_strict(monkeypatch, tmp_path):
+    # changed: the same loop with one repeat per segment is not cut by the app's rule (the known
+    # limit), so no round runs on it; the coverage metric still collapses the whole file
+    loop = [w("а", i * 1.0, 0.5 + i * 1.0) for i in range(30)]
+    segs = [{"start": x["start"], "end": x["end"], "text": "а", "compression_ratio": None, "words": [x]}
+            for x in loop]
+    base = {"words": loop, "segments": [{k: v for k, v in x.items() if k != "words"} for x in segs],
+            "elapsed_s": 5.0}
+    calls, doc = _h_run(monkeypatch, tmp_path, {("A", "mlx"): base}, [[w("x", 10.0, 11.0)]])
+    assert not calls
+    assert M.compute_metrics([(0.0, 30.0)], doc, 30.0).coverage < 0.4
+
+
+def test_config_a_flags_equal_the_apps_flags():
+    # the tool keeps its own flag lists (the app's are built into the backends); this fails
+    # when a flag of the app changes and configuration A, the base of F-I, does not
+    mlx = T.MlxBackend.__new__(T.MlxBackend)
+    mlx.exe, mlx.model = "mlx", "m"
+    cmd = mlx._command(Path("a.wav"), Path("."), None)
+    flags = M.mlx_flags("A")
+    assert cmd[cmd.index(flags[0]):] == flags
+    fw = T.FasterWhisperBackend.__new__(T.FasterWhisperBackend)
+    app = fw._decode_kwargs()
+    assert {k: v for k, v in app.items() if k not in ("initial_prompt", "hotwords")} == M.fw_kwargs("A", None)
 
 
 def test_hallucinated_segment_does_not_hide_a_gap(monkeypatch, tmp_path):
