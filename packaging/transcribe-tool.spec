@@ -8,6 +8,8 @@ import platform
 import sys
 from pathlib import Path
 
+from PyInstaller.utils.hooks import collect_data_files
+
 PROJECT_ROOT = Path(SPECPATH).parent
 IS_MACOS = sys.platform == "darwin"
 IS_WINDOWS = sys.platform == "win32"
@@ -22,6 +24,9 @@ datas = [
     (str(PROJECT_ROOT / "transcribe.py"), "."),
     (str(PROJECT_ROOT / "frames.py"), "."),
 ]
+# transcribe.py's second pass finds the speech with faster-whisper's Silero VAD; the model is
+# the data file faster_whisper/assets/silero_vad_v6.onnx, which PyInstaller does not see.
+datas += collect_data_files("faster_whisper")
 
 
 # ------------------------------------------------------------ bundled ffmpeg
@@ -46,6 +51,7 @@ if bin_dir and bin_dir.is_dir():
 hiddenimports = [
     "yt_dlp",
     "faster_whisper",
+    "onnxruntime",
     "platformdirs",
     # The CLI scripts ship as data files, so PyInstaller cannot see their imports —
     # stdlib modules nothing else in the app pulls in must be listed by hand.
@@ -53,6 +59,7 @@ hiddenimports = [
     "bisect",
     "difflib",
     "tempfile",
+    "wave",
     "urllib.parse",
 ]
 # Only try to pack mlx on Apple Silicon; it doesn't exist elsewhere.
