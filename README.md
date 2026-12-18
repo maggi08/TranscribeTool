@@ -142,7 +142,9 @@ a single word. So each file is decoded in two steps, the same on both engines:
 Along the way a word repeated 4+ times, or a phrase of 2-5 words repeated 3+ times, is cut down to
 one occurrence inside its segment (the model's loops); each cut is logged as `Loop trimmed`. The gaps
 are looked for in the words that will be written, so a loop cut inside a segment leaves a gap that is
-refilled. One limit: a loop whose repeats come one to a segment is not cut, and the speech under it
+refilled. A word holds speech for at most 2 s: Whisper sometimes skips a stretch and stretches the
+word before it over the whole stretch (13 s for one word), so the speech behind such a word is a gap
+too, and the word is cut to 2 s where something is added behind it. One limit: a loop whose repeats come one to a segment is not cut, and the speech under it
 is not decoded again. mlx_whisper 0.4.3 mishandles several separate
 windows (it starts every window after the first in the wrong place), so for mlx the windows are cut
 into one temporary wav, decoded in a separate `mlx_whisper` call (under the same lock and disk check)

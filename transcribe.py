@@ -499,6 +499,7 @@ def _shippable(segments, stem: str, quiet: bool = False) -> list:
 SAMPLE_RATE = 16000
 TOLERANCE_S = 0.5          # a word covers the speech within this distance
 MIN_GAP_S = 3.0            # a stretch without words that holds more speech than this is a gap
+WORD_HOLD_MAX_S = 2.0      # a word holds speech for at most this long (see `_held_end`)
 MAX_WINDOW_S = 20.0
 MIN_REFILL_WINDOW_S = 1.0  # a window shorter than this is not decoded again
 SECOND_PASS_ROUNDS = 2     # a round that adds no words is the last one
@@ -550,9 +551,32 @@ def span_total(spans: list[Span]) -> float:
     return sum(end - start for start, end in spans)
 
 
+def _held_end(start: float, end: float) -> float:
+    """How far a word from `start` to `end` holds the speech: at most WORD_HOLD_MAX_S.
+
+    Whisper sometimes skips a stretch it cannot make out and stretches the word before it over
+    the whole stretch (13 s for one word on a 30-s window), so a word that long is not taken as
+    speech covered: the stretch behind it is a gap and is decoded again. Real words in the
+    measured recordings are at most 2 s long."""
+    return min(end, start + WORD_HOLD_MAX_S)
+
+
 def word_spans(words: list[dict], tolerance: float = TOLERANCE_S) -> list[Span]:
-    """`words`: dicts with "start" and "end" in seconds."""
-    return merge_spans([(max(0.0, w["start"] - tolerance), w["end"] + tolerance) for w in words])
+    """`words`: dicts with "start" and "end" in seconds; each word holds at most WORD_HOLD_MAX_S."""
+    return merge_spans([(max(0.0, w["start"] - tolerance), _held_end(w["start"], w["end"]) + tolerance)
+                        for w in words])
+
+
+def _hold_words(seg):
+    """`seg` (start, end, text, words) with each word cut to what it holds (`_held_end`); `seg`
+    itself when no word is longer than that."""
+    words = list(seg[3] or ())
+    held = [w if w[1] is None or w[2] is None or float(w[2]) <= _held_end(float(w[1]), float(w[2]))
+            else (w[0], w[1], _held_end(float(w[1]), float(w[2])), *w[3:]) for w in words]
+    if held == words:
+        return seg
+
+    return (seg[0], seg[1], seg[2], held)
 
 
 def find_gaps(speech: list[Span], words: list[dict], duration: float,
@@ -875,7 +899,9 @@ def merge_second_pass(first, second, windows: list[Span], duration: float | None
     for seg in first:
         shipped = _shippable([seg], "", quiet=True)
         if shipped:
-            shown_of[id(seg)] = shipped[0]
+            # a stretched word yields to what is added behind it (`_hold_words`); a segment no
+            # added one touches is written as it was, stretched word included
+            shown_of[id(seg)] = _hold_words(shipped[0])
     occupied = [span for shown in shown_of.values() for span in _occupied(shown)]
     extra = []
     hit = []

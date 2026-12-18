@@ -63,3 +63,12 @@ def titled_reel(reel_ref, tmp_path_factory):
          "-filter_complex", "[0:v][1:v]overlay=0:0:format=auto,format=yuv420p[v]",
          "-map", "[v]", "-an", "-c:v", "libx264", "-crf", "18", str(video)], check=True)
     return video, placed
+
+
+@pytest.fixture
+def words_hold_their_span(monkeypatch):
+    """For tests whose made-up words stand for whole stretches of speech (a 5 s "word"): the
+    limit on how long a word holds speech (`transcribe.WORD_HOLD_MAX_S`) is lifted, so they keep
+    testing their own rule. The limit itself is tested on its own, with words of real length."""
+    import transcribe
+    monkeypatch.setattr(transcribe, "WORD_HOLD_MAX_S", 3600.0)

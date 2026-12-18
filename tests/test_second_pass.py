@@ -500,6 +500,7 @@ def test_nothing_to_add_leaves_the_first_pass_untouched():
     assert T.merge_second_pass(first, [_seg(("x", 40.0, 41.0))], [(5.0, 25.0)], 60.0)[0] is one
 
 
+@pytest.mark.usefixtures("words_hold_their_span")
 def test_a_gap_inside_one_segment_splits_it_by_words():
     one = _seg(("a", 0.0, 5.0), ("b", 25.0, 30.0))
     out = T.merge_second_pass([one], [_seg(("x", 5.0, 25.0))], [(5.0, 25.0)], 30.0)
@@ -549,6 +550,7 @@ def test_the_marks_of_split_parts_come_from_their_words():
     assert [(s[0], s[1]) for s in out] == [(0.0, 1.0), (5.0, 6.0), (20.0, 21.0)]
 
 
+@pytest.mark.usefixtures("words_hold_their_span")
 def test_marks_reaching_into_the_window_are_pulled_to_their_words():
     first = [_seg(("a", 0.0, 5.0), end=7.0), _seg(("c", 25.0, 30.0)), ]
     first[1] = (22.0,) + first[1][1:]
@@ -772,3 +774,34 @@ def test_load_audio_ffmpeg_runs_the_command_of_mlx_whisper_and_reports_a_failure
     monkeypatch.setattr(T.subprocess, "run", failing)
     with pytest.raises(RuntimeError, match="moov atom not found"):
         T.load_audio_ffmpeg(Path("x.mkv"))
+
+
+# --- a word Whisper stretched over speech it skipped: the speech behind it is decoded again ---
+
+def test_merge_cuts_a_stretched_word_to_make_room_for_what_is_added():
+    first = [_seg(("a", 0.0, 1.0), ("q", 1.0, 14.0)), _seg(("c", 14.0, 15.0))]
+    out = T.merge_second_pass(first, [_seg(("x", 3.0, 8.0), ("y", 8.0, 13.5))], [(3.0, 14.0)], 15.0)
+    assert [(s[0], s[1], s[2]) for s in out] == [(0.0, 3.0, " a q"), (3.0, 13.5, " x y"), (14.0, 15.0, " c")]
+    assert [w[1:3] for w in out[0][3]] == [(0.0, 1.0), (1.0, 3.0)]   # q held to 1.0 + 2.0
+
+
+def test_a_stretched_word_nothing_is_added_behind_is_kept_as_it_was():
+    stretched = _seg(("a", 0.0, 1.0), ("q", 1.0, 14.0))
+    other = _seg(("c", 20.0, 21.0))
+    out = T.merge_second_pass([stretched, other], [_seg(("x", 22.0, 23.0))], [(21.5, 30.0)], 30.0)
+    assert out[0] is stretched
+
+
+def test_fw_speech_under_a_stretched_word_is_refilled(tmp_path, monkeypatch):
+    env(monkeypatch)
+    first = [fw_seg(ladder(0, 5, "a") + [fw_word("q", 5.0, 25.0)] + ladder(25, 30, "c"))]
+    backend, calls = fw_backend(first, [[fw_seg(ladder(7, 25, "b"))]])
+    backend.transcribe_file(tmp_path / "clip.wav", tmp_path, None, srt=True)
+    assert len(calls) == 2 and calls[1][1]["clip_timestamps"] == [7.0, 25.0]
+    txt, srt, doc = files(tmp_path)
+    words = doc["words"]
+    assert [x["w"] for x in words] == ([f"a{i}" for i in range(5)] + ["q"] + [f"b{i}" for i in range(7, 25)]
+                                       + [f"c{i}" for i in range(25, 30)])
+    assert [(x["start"], x["end"]) for x in words if x["w"] == "q"] == [(5.0, 7.0)]
+    assert all(p["end"] <= n["start"] + 1e-9 for p, n in zip(words, words[1:]))
+    assert all(p[1] <= n[0] + 1e-9 for p, n in zip(srt, srt[1:])) and "b10" in txt
