@@ -4,6 +4,8 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
 
 import measure_transcript as M  # noqa: E402
@@ -26,6 +28,7 @@ def test_tolerance_half_second():
     assert abs(M.coverage([(0.0, 10.0)], [w("а", 1.0, 2.0)]) - 0.2) < 1e-9
 
 
+@pytest.mark.usefixtures("words_hold_their_span")
 def test_gap_longer_than_three_seconds_found():
     speech = [(0.0, 20.0)]
     words = [w("а", 0.0, 5.0), w("б", 12.0, 20.0)]
@@ -33,6 +36,7 @@ def test_gap_longer_than_three_seconds_found():
     assert gaps == [(5.0, 12.0)]
 
 
+@pytest.mark.usefixtures("words_hold_their_span")
 def test_gap_of_exactly_three_seconds_is_not_a_gap():
     speech = [(0.0, 10.0)]
     words = [w("а", 0.0, 3.5), w("б", 7.5, 10.0)]  # uncovered 4.0-7.0 = 3.0 s
@@ -151,6 +155,7 @@ def _base_doc(words, elapsed):
     return {"words": words, "segments": [seg], "elapsed_s": elapsed}
 
 
+@pytest.mark.usefixtures("words_hold_their_span")
 def test_run_cell_f_and_g_second_pass_uses_base_letter_over_gaps(monkeypatch, tmp_path):
     for config, base in (("F", "A"), ("G", "C")):
         results = {(base, "mlx"): _base_doc([w("a", 0.0, 5.0)], 100.0)}
@@ -167,6 +172,7 @@ def test_run_cell_without_base_runs_it_then_second_pass(monkeypatch, tmp_path):
     assert doc["config"] == "G"
 
 
+@pytest.mark.usefixtures("words_hold_their_span")
 def test_run_cell_no_gaps_skips_second_pass(monkeypatch, tmp_path):
     results = {("C", "mlx"): _base_doc([w("a", 0.0, 30.0)], 100.0)}
     calls, doc = _run_cell(monkeypatch, tmp_path, "G", results, None)
@@ -195,6 +201,7 @@ def _matrix_args(tmp_path, configs, resume):
          "--out", str(tmp_path)] + (["--resume"] if resume else []))
 
 
+@pytest.mark.usefixtures("words_hold_their_span")
 def test_matrix_resume_reuses_base_not_in_configs(monkeypatch, tmp_path):
     import json
     calls = []
@@ -412,6 +419,7 @@ def _h_run(monkeypatch, tmp_path, results, new_words_per_call):
     return calls, results[("H", "mlx")]
 
 
+@pytest.mark.usefixtures("words_hold_their_span")
 def test_h_stops_when_no_gaps_remain(monkeypatch, tmp_path):
     results = {("A", "mlx"): _base_doc([w("a", 0.0, 5.0)], 10.0)}
     calls, doc = _h_run(monkeypatch, tmp_path, results, [[[w("x", 5.0, 25.0)], [w("y", 25.0, 30.0)]]])
@@ -419,6 +427,7 @@ def test_h_stops_when_no_gaps_remain(monkeypatch, tmp_path):
     assert len(doc["second_pass_rounds"]) == 1
 
 
+@pytest.mark.usefixtures("words_hold_their_span")
 def test_h_stops_when_a_round_adds_nothing(monkeypatch, tmp_path):
     results = {("A", "mlx"): _base_doc([w("a", 0.0, 5.0)], 10.0)}
     calls, doc = _h_run(monkeypatch, tmp_path, results, [[]])
@@ -433,6 +442,7 @@ def test_h_stops_after_three_rounds(monkeypatch, tmp_path):
     assert doc["elapsed_s"] >= 10.0 and len(doc["words"]) == 4
 
 
+@pytest.mark.usefixtures("words_hold_their_span")
 def test_matrix_resume_reuses_a_for_h(monkeypatch, tmp_path):
     import json
     calls = []
@@ -515,6 +525,7 @@ def test_config_a_flags_equal_the_apps_flags():
     assert {k: v for k, v in app.items() if k not in ("initial_prompt", "hotwords")} == M.fw_kwargs("A", None)
 
 
+@pytest.mark.usefixtures("words_hold_their_span")
 def test_hallucinated_segment_does_not_hide_a_gap(monkeypatch, tmp_path):
     assert M.T.is_hallucination("Thanks for watching!")
     base = {"words": [w("a", 0.0, 5.0), w("Thanks", 5.0, 30.0)],
@@ -629,3 +640,18 @@ def test_i_uses_the_apps_round_filter(monkeypatch, tmp_path):
     res = {("A", "mlx"): _base_doc([w("a", 0.0, 5.0)], 10.0)}
     M.run_cell("mlx", "I", Path("kk-s.m4a"), "kk", "m", [(0.0, 30.0)], [0] * (16000 * 30), None, tmp_path, res)
     assert calls and set(calls) == {"kk-s"}
+
+
+# --- a word Whisper stretched over speech it skipped holds at most WORD_HOLD_MAX_S ---
+
+def test_a_stretched_word_does_not_cover_the_speech_behind_it():
+    speech = [(0.0, 20.0)]
+    words = [w("а", 0.0, 1.0), w("қазіргі", 1.0, 19.0), w("б", 19.0, 20.0)]
+    assert T.find_gaps(speech, words, 20.0) == [(3.0, 19.0)]     # held to 1.0 + 2.0
+    assert M.coverage(speech, words) < 0.3
+
+
+def test_a_word_of_two_seconds_still_covers_its_span():
+    speech = [(0.0, 6.0)]
+    words = [w("а", 0.0, 2.0), w("б", 2.0, 4.0), w("в", 4.0, 6.0)]
+    assert T.find_gaps(speech, words, 6.0) == [] and M.coverage(speech, words) == 1.0
