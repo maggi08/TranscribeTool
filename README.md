@@ -85,6 +85,8 @@ is just "Video by <account>". Subtitle-first (`--prefer-subtitles`) is skipped f
 
 Output folder defaults to the folder of the `.txt` file (or cwd). Files saved as `<video_title>.mp4` (or `.m4a` with `--audio-only`). See the per-video progress + summary at the end; exit code 1 if any download failed.
 
+**Post caption:** next to every downloaded file (and next to the `.txt` when subtitle-first replaces the download) `download.py` writes `<stem>.post.json` — a compact card taken from the same yt-dlp answer, no extra request. Fields: `id`, `post_id`, `url`, `source`, `author`, `author_name`, `title`, `description` (the caption, as is), `upload_date` (`YYYY-MM-DD`), `timestamp`, `like_count`, `comment_count`, `view_count`, `duration`, `media`; anything missing is `null`. An Instagram carousel gets one file per item (named by that item's stem) with a shared `post_id`. A link already in `.yt-dlp-archive.txt` is skipped and gets no card: use `--force` to download it again, or the earlier `meta/` pass for old downloads.
+
 ### 3. Transcribe
 
 ```bash
