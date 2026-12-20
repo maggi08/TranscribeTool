@@ -149,7 +149,9 @@ def _write_post_json(path, doc):
             f.write("\n")
         os.replace(tmp, path)
         return True
-    except OSError as e:
+    except (OSError, ValueError) as e:
+        # ValueError covers UnicodeEncodeError: a lone surrogate in the caption
+        # makes json.dump fail; the media is on disk, so the item still counts.
         try:
             os.remove(tmp)
         except OSError:

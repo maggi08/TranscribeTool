@@ -135,6 +135,31 @@ def test_replace_failure_leaves_no_temp(monkeypatch, tmp_path):
     assert list(tmp_path.iterdir()) == []
 
 
+def test_lone_surrogate_in_caption_does_not_raise(tmp_path, capsys):
+    path = tmp_path / "a.post.json"
+    doc = {"id": "1", "description": "\ud83d broken caption"}
+    assert download._write_post_json(str(path), doc) is False
+    assert list(tmp_path.iterdir()) == []   # neither the card nor its .tmp
+    assert "could not write" in capsys.readouterr().out
+
+
+def test_download_succeeds_when_caption_cannot_be_encoded(monkeypatch, tmp_path):
+    info = _info(description="\ud83d broken caption",
+                 requested_downloads=[{"filepath": str(tmp_path / "a.mp4")}])
+
+    class Y:
+        def __init__(self, opts): pass
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def extract_info(self, url, download=True): return info
+        def prepare_filename(self, i): return str(tmp_path / "a.mp4")
+
+    monkeypatch.setattr(download.yt_dlp, "YoutubeDL", Y)
+    title, source, wrote = download.download("https://x/", str(tmp_path))
+    assert (title, source, wrote) == ("Video by acc", "media", False)
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_done_note_combinations():
     assert download._done_note("media", True) == "подпись"
     assert download._done_note("subtitle", True) == "субтитры, подпись"
