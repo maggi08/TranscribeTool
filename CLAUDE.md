@@ -50,7 +50,7 @@ Smoke-test a transcription change on a short clip with `./transcribe.sh clip.m4a
 
 ### Other scripts
 
-- `download.py` (yt-dlp): names files `<title> [<id>]`, keeps `.yt-dlp-archive.txt` to skip already-downloaded videos (`--force` bypasses it). Instagram posts are named `<account> <date> [<post id>]`. `migrate_folder.py` converts folders from the old naming without an id.
+- `download.py` (yt-dlp): names files `<title> [<id>]`, keeps `.yt-dlp-archive.txt` to skip already-downloaded videos (`--force` bypasses it). Instagram posts are named `<account> <date> [<post id>]`. Writes `<stem>.post.json` next to each file (or next to the `.txt` in subtitle-first) from the same `info` — `id`, `post_id`, `url`, `source`, `author`, `author_name`, `title`, `description` (caption), `upload_date`, counts, `duration`, `media`, missing = `null`; an Instagram carousel gets one file per item with a shared `post_id`; an archived link gets none (`--force` or the old `meta/` pass). `migrate_folder.py` converts folders from the old naming without an id.
 - `frames.py`: scene-change and interval frames via ffmpeg, OCR via the macOS Vision framework (pyobjc). OCR does not take the Whisper lock. It deduplicates repeated screens by comparing new text in changed regions, then renders `<name>.frames.md` against `<name>.srt`, so frames and transcription can run in either order.
   - Limitation: the OCR timeout/retry worker (`_OcrWorker`) runs only from source; in the frozen `.app` OCR stays in-process with no timeout, because spawning the bundle binary adds a second Dock icon, so a hung Vision call hangs the job.
 - Settings: `transcribe_tool/config.py` → `~/Library/Application Support/TranscribeTool/config.json` (`%APPDATA%` on Windows).

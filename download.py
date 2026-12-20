@@ -110,11 +110,102 @@ def _record_archive(archive, video_id, force):
         pass
 
 
+def _post_doc(info, media_name, post_id=None):
+    """Compact post card for `<stem>.post.json`, built only from the `info`
+    yt-dlp already returned (no second request). Missing fields become null."""
+    info = info or {}
+    date = str(info.get("upload_date") or "")
+    if len(date) == 8 and date.isdigit():
+        date = f"{date[:4]}-{date[4:6]}-{date[6:]}"
+    else:
+        date = None
+    extractor = info.get("extractor_key") or info.get("extractor")
+    return {
+        "id": info.get("id"),
+        "post_id": post_id or info.get("id"),
+        "url": info.get("webpage_url") or info.get("original_url"),
+        "source": extractor.lower() if extractor else None,
+        "author": info.get("channel") or info.get("uploader_id"),
+        "author_name": info.get("uploader"),
+        "title": info.get("title"),
+        "description": info.get("description"),
+        "upload_date": date,
+        "timestamp": info.get("timestamp"),
+        "like_count": info.get("like_count"),
+        "comment_count": info.get("comment_count"),
+        "view_count": info.get("view_count"),
+        "duration": info.get("duration"),
+        "media": media_name,
+    }
+
+
+def _write_post_json(path, doc):
+    """Write the post card next to the media. A failed write prints one line and
+    never fails the download. Returns True when the file was written."""
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(doc, f, ensure_ascii=False, indent=1)
+            f.write("\n")
+        os.replace(tmp, path)
+        return True
+    except OSError as e:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        print(f"  (could not write {os.path.basename(path)}: {e})")
+        return False
+
+
+def _post_json_path(media_path):
+    return os.path.splitext(media_path)[0] + ".post.json"
+
+
+def _info_media_path(ydl, info):
+    downloads = info.get("requested_downloads") or []
+    if downloads and downloads[0].get("filepath"):
+        return downloads[0]["filepath"]
+    # Fallback only for a file that is really on disk (an archive-skipped entry
+    # has no download, so there is nothing to describe).
+    guess = ydl.prepare_filename(info)
+    return guess if guess and os.path.exists(guess) else None
+
+
+def _write_post_files(ydl, info):
+    """Write `.post.json` for a downloaded post: one file for a single video,
+    one per entry (shared post_id) for a carousel. True if all were written."""
+    if info.get("_type") == "playlist":
+        post = {k: v for k, v in info.items() if k != "entries"}
+        ok = False
+        for entry in info.get("entries") or []:
+            if not entry:
+                continue
+            merged = dict(post)
+            merged.update({k: v for k, v in entry.items() if v is not None})
+            media = _info_media_path(ydl, entry)
+            if not media:
+                continue
+            doc = _post_doc(merged, os.path.basename(media), post_id=post.get("id"))
+            ok = _write_post_json(_post_json_path(media), doc) or ok
+        return ok
+    media = _info_media_path(ydl, info)
+    if not media:
+        return False
+    return _write_post_json(_post_json_path(media),
+                            _post_doc(info, os.path.basename(media)))
+
+
+def _done_note(source, wrote):
+    parts = (["субтитры"] if source == "subtitle" else []) + (["подпись"] if wrote else [])
+    return ", ".join(parts)
+
+
 def _try_subtitle_first(url, output_dir, language, cookies_browser, cookies_file,
                         archive, force):
     """If the video has *good* subtitles (human/manual, or the original-language
     auto-caption `<lang>-orig`), fetch only the subtitle, convert it to the
-    transcript .txt, and return the title. Return None to fall back to a normal
+    transcript .txt, and return (title, post_json_written). Return None to fall back to a normal
     media download (no good subtitles, or anything went wrong)."""
     try:
         inspect = _network_opts(output_dir, cookies_browser, cookies_file)
@@ -138,11 +229,14 @@ def _try_subtitle_first(url, output_dir, language, cookies_browser, cookies_file
             txt_path = os.path.splitext(ydl.prepare_filename(info))[0] + ".txt"
             title = info.get("title") or url
             video_id = info.get("id")
+            post_doc = _post_doc(info, os.path.basename(txt_path))
+            post_path = _post_json_path(txt_path)
 
         if os.path.exists(txt_path) and not force:
             print(f"  Skipping (transcript exists): {os.path.basename(txt_path)}")
             _record_archive(archive, video_id, force)
-            return title
+            wrote = os.path.exists(post_path) or _write_post_json(post_path, post_doc)
+            return title, wrote
 
         sub_opts = _network_opts(output_dir, cookies_browser, cookies_file)
         sub_opts.update({
@@ -168,7 +262,7 @@ def _try_subtitle_first(url, output_dir, language, cookies_browser, cookies_file
         _record_archive(archive, video_id, force)
         print(f"  ✓ subtitle ({key}, {kind}) → wrote transcript, "
               f"skipped download + transcribe")
-        return title
+        return title, _write_post_json(post_path, post_doc)
     except Exception as e:
         print(f"  (subtitle-first failed: {e} — falling back to download)")
         return None
@@ -181,10 +275,10 @@ def download(url, output_dir, audio_only=False, force=False, cookies_browser=Non
     # Subtitle-first is a YouTube feature; elsewhere it would only cost an extra
     # request (Instagram rate-limits hard) before the download it falls back to.
     if prefer_subtitles and _YOUTUBE_URL.match(url):
-        title = _try_subtitle_first(url, output_dir, language, cookies_browser,
-                                    cookies_file, archive, force)
-        if title is not None:
-            return title, "subtitle"
+        result = _try_subtitle_first(url, output_dir, language, cookies_browser,
+                                     cookies_file, archive, force)
+        if result is not None:
+            return result[0], "subtitle", result[1]
 
     opts = _network_opts(output_dir, cookies_browser, cookies_file)
     opts.update({"quiet": False, "no_warnings": False, "overwrites": False})
@@ -204,8 +298,9 @@ def download(url, output_dir, audio_only=False, force=False, cookies_browser=Non
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=True)
         if not info:
-            return url, "media"  # archived / skipped — treated as success
-        return info.get("title") or url, "media"
+            return url, "media", False  # archived / skipped — treated as success
+        wrote = _write_post_files(ydl, info)
+        return info.get("title") or url, "media", wrote
 
 
 def read_links_from_file(filepath):
@@ -339,7 +434,7 @@ def main():
         print("-" * 60)
         run_events.item_start("download", i, total, link)
         try:
-            title, source = download(
+            title, source, wrote = download(
                 link, output_dir, audio_only=args.audio_only,
                 force=args.force, cookies_browser=args.cookies_from_browser,
                 cookies_file=args.cookies,
@@ -349,7 +444,7 @@ def main():
             if source == "subtitle":
                 subtitle_count += 1
             print(f"\n  ✓ [{i}/{total}] Done: {title}")
-            note = "субтитры" if source == "subtitle" else ""
+            note = _done_note(source, wrote)
             run_events.item_done("download", i, total, title or link, note)
         except Exception as e:
             failed.append((link, str(e)))
